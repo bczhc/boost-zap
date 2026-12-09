@@ -900,26 +900,32 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        val maxAttempts = if (logCommand) 3 else 1
         executor.execute {
-            try {
-                DatagramSocket().use { sock ->
-                    sock.soTimeout = 1000
-                    val addr = InetAddress.getByName(ip)
-                    val data = "$cmd\n".toByteArray(Charsets.US_ASCII)
-                    sock.send(DatagramPacket(data, data.size, addr, UDP_PORT))
-                    if (logCommand) appendLog("> $cmd")
+            var lastErr: Exception? = null
+            for (attempt in 1..maxAttempts) {
+                try {
+                    DatagramSocket().use { sock ->
+                        sock.soTimeout = if (maxAttempts > 1) 400 else 600
+                        val addr = InetAddress.getByName(ip)
+                        val data = "$cmd\n".toByteArray(Charsets.US_ASCII)
+                        sock.send(DatagramPacket(data, data.size, addr, UDP_PORT))
+                        if (logCommand && attempt == 1) appendLog("> $cmd")
 
-                    val buf = ByteArray(256)
-                    val pkt = DatagramPacket(buf, buf.size)
-                    sock.receive(pkt)
-                    val resp = String(pkt.data, 0, pkt.length, Charsets.UTF_8).trim()
-                    if (logCommand) appendLog("< $resp")
-                    setConnectionPill("● 已连接 $ip (点此管理)", "#10B981")
+                        val buf = ByteArray(256)
+                        val pkt = DatagramPacket(buf, buf.size)
+                        sock.receive(pkt)
+                        val resp = String(pkt.data, 0, pkt.length, Charsets.UTF_8).trim()
+                        if (logCommand) appendLog("< $resp")
+                        setConnectionPill("● 已连接 $ip (点此管理)", "#10B981")
+                        return@execute
+                    }
+                } catch (e: Exception) {
+                    lastErr = e
                 }
-            } catch (e: Exception) {
-                if (logCommand) appendLog("[错误] 发送失败 ($ip): ${e.message}")
-                setConnectionPill("○ 连接超时 $ip · 点此重试", "#F59E0B")
             }
+            if (logCommand) appendLog("[错误] 发送失败 ($ip): ${lastErr?.message}")
+            setConnectionPill("○ 连接超时 $ip · 点此重试", "#F59E0B")
         }
     }
 

@@ -14,7 +14,7 @@ use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
 use embedded_io_async::{Read as _, Write as _};
 use esp_hal::clock::CpuClock;
-use esp_hal::mcpwm::operator::PwmPinConfig;
+use esp_hal::mcpwm::operator::{PwmActions, PwmPinConfig, UpdateAction};
 use esp_hal::mcpwm::timer::{CounterDirection, PeriodUpdatingMethod, PwmWorkingMode};
 use esp_hal::mcpwm::{McPwm, PeripheralClockConfig};
 use esp_hal::peripherals::{GPIO1, MCPWM0, PCR};
@@ -51,7 +51,17 @@ const TICK_US: u32 = 20;
 const MAX_HIGH_TICKS: u16 = 100; // 100 * 20 us = 2000 us (2.0 ms hard safety limit)
 const MAX_FREQ_HZ: u16 = 400;
 const MAX_WAVE_STEPS: usize = 32;
-const WAVE_UPDATE_MS: u64 = 25; // 40 Hz smooth envelope interpolation
+const WAVE_UPDATE_MS: u64 = 5; // 200 Hz silky-smooth envelope & frequency interpolation
+
+const ACTIVE_ACTIONS: PwmActions<true> = PwmActions::empty()
+    .on_up_counting_timer_equals_zero(UpdateAction::SetHigh)
+    .on_up_counting_timer_equals_timestamp(UpdateAction::SetLow)
+    .on_up_counting_timer_equals_period(UpdateAction::SetLow);
+
+const SILENT_ACTIONS: PwmActions<true> = PwmActions::empty()
+    .on_up_counting_timer_equals_zero(UpdateAction::SetLow)
+    .on_up_counting_timer_equals_timestamp(UpdateAction::SetLow)
+    .on_up_counting_timer_equals_period(UpdateAction::SetLow);
 
 #[derive(Clone, Copy, Debug)]
 struct WaveStep {
@@ -96,6 +106,8 @@ impl SharedState {
 
 /// Global master intensity scale (0..=100%). Defaults to 50% (max 1000 us) on boot for safety.
 static MASTER_POWER: AtomicU8 = AtomicU8::new(50);
+/// Monotonic generation counter incremented on every mode/waveform switch (never by POWER).
+static WAVE_GEN: AtomicU32 = AtomicU32::new(0);
 static STATE: Mutex<CriticalSectionRawMutex, SharedState> = Mutex::new(SharedState::new());
 static CONFIG_CHANGED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static WIFI_STATUS: Mutex<CriticalSectionRawMutex, String<96>> = Mutex::new(String::new());
@@ -201,6 +213,25 @@ fn calc_pwm_params(freq_mhz: u32, amp_pct: u8, master_pct: u8) -> (u16, u16) {
     (period, high_ticks)
 }
 
+async fn stop_pwm_safely(
+    timer0: &mut esp_hal::mcpwm::timer::Timer<0, MCPWM0<'static>>,
+    pwm_pin: &mut esp_hal::mcpwm::operator::PwmPin<'static, MCPWM0<'static>, 0, true>,
+    timer_running: &mut bool,
+) {
+    if *timer_running {
+        // Keep UTEA=SetLow active so any in-progress <=2ms pulse finishes cleanly,
+        // while UTEZ=SetLow prevents any new pulse from starting.
+        pwm_pin.set_actions(SILENT_ACTIONS);
+        pwm_pin.set_timestamp(0);
+        Timer::after_millis(3).await;
+        timer0.stop();
+        *timer_running = false;
+    } else {
+        pwm_pin.set_actions(SILENT_ACTIONS);
+        pwm_pin.set_timestamp(0);
+    }
+}
+
 /// Hardware MCPWM engine: drives GPIO1 with exact hardware pulse widths (0..=2000 us)
 /// and runs programmable multi-segment Coyote-style waveforms with zero Wi-Fi jitter.
 #[embassy_executor::task]
@@ -220,12 +251,13 @@ async fn pwm_task(mcpwm_periph: MCPWM0<'static>, gp1: GPIO1<'static>) {
     let mut pwm_pin = mcpwm
         .operator0
         .with_pin_a(gp1, PwmPinConfig::UP_ACTIVE_HIGH);
+    pwm_pin.set_actions(SILENT_ACTIONS);
     pwm_pin.set_timestamp(0);
 
     let mut timer_running = false;
-    let mut prev_high_ticks: u16 = 0;
 
     loop {
+        let my_gen = WAVE_GEN.load(Ordering::Acquire);
         let mode = {
             let st = STATE.lock().await;
             st.mode.clone()
@@ -233,13 +265,7 @@ async fn pwm_task(mcpwm_periph: MCPWM0<'static>, gp1: GPIO1<'static>) {
 
         match mode {
             OutputMode::Off => {
-                if timer_running {
-                    pwm_pin.set_timestamp(0);
-                    Timer::after_millis(3).await;
-                    mcpwm.timer0.stop();
-                    timer_running = false;
-                    prev_high_ticks = 0;
-                }
+                stop_pwm_safely(&mut mcpwm.timer0, &mut pwm_pin, &mut timer_running).await;
                 {
                     let mut st = STATE.lock().await;
                     st.cur_freq_mhz = 0;
@@ -247,35 +273,55 @@ async fn pwm_task(mcpwm_periph: MCPWM0<'static>, gp1: GPIO1<'static>) {
                     st.cur_step = 0;
                     st.total_steps = 0;
                 }
-                CONFIG_CHANGED.wait().await;
+                if WAVE_GEN.load(Ordering::Acquire) == my_gen {
+                    CONFIG_CHANGED.wait().await;
+                }
             }
             OutputMode::Constant { freq_mhz } => {
-                let master = MASTER_POWER.load(Ordering::Relaxed);
-                let (period, high_ticks) = calc_pwm_params(freq_mhz, 100, master);
-                apply_pwm(
-                    &mut mcpwm.timer0,
-                    &mut pwm_pin,
-                    &clock_cfg,
-                    period,
-                    high_ticks,
-                    &mut timer_running,
-                    &mut prev_high_ticks,
-                );
-                {
-                    let mut st = STATE.lock().await;
-                    st.cur_freq_mhz = freq_mhz;
-                    st.cur_pulse_us = high_ticks * (TICK_US as u16);
-                    st.cur_step = 0;
-                    st.total_steps = 0;
+                // Clean stop first on mode switch so slow->fast transitions are instant and glitch-free
+                stop_pwm_safely(&mut mcpwm.timer0, &mut pwm_pin, &mut timer_running).await;
+
+                loop {
+                    if WAVE_GEN.load(Ordering::Acquire) != my_gen {
+                        break;
+                    }
+                    let master = MASTER_POWER.load(Ordering::Relaxed);
+                    let (period, high_ticks) = calc_pwm_params(freq_mhz, 100, master);
+                    apply_pwm(
+                        &mut mcpwm.timer0,
+                        &mut pwm_pin,
+                        &clock_cfg,
+                        period,
+                        high_ticks,
+                        &mut timer_running,
+                    )
+                    .await;
+                    {
+                        let mut st = STATE.lock().await;
+                        st.cur_freq_mhz = if high_ticks > 0 { freq_mhz } else { 0 };
+                        st.cur_pulse_us = high_ticks * (TICK_US as u16);
+                        st.cur_step = 0;
+                        st.total_steps = 0;
+                    }
+                    if WAVE_GEN.load(Ordering::Acquire) != my_gen {
+                        break;
+                    }
+                    CONFIG_CHANGED.wait().await;
                 }
-                CONFIG_CHANGED.wait().await;
             }
             OutputMode::Waveform { steps, looping } => {
+                // Clean stop before starting a newly selected waveform
+                stop_pwm_safely(&mut mcpwm.timer0, &mut pwm_pin, &mut timer_running).await;
+
                 let total_steps = steps.len() as u8;
                 let mut step_idx: usize = 0;
                 let mut step_start = Instant::now();
 
                 'wave: loop {
+                    if WAVE_GEN.load(Ordering::Acquire) != my_gen {
+                        break 'wave;
+                    }
+
                     if step_idx >= steps.len() {
                         if looping {
                             step_idx = 0;
@@ -283,7 +329,9 @@ async fn pwm_task(mcpwm_periph: MCPWM0<'static>, gp1: GPIO1<'static>) {
                         } else {
                             {
                                 let mut st = STATE.lock().await;
-                                st.mode = OutputMode::Off;
+                                if WAVE_GEN.load(Ordering::Acquire) == my_gen {
+                                    st.mode = OutputMode::Off;
+                                }
                             }
                             break 'wave;
                         }
@@ -319,8 +367,8 @@ async fn pwm_task(mcpwm_periph: MCPWM0<'static>, gp1: GPIO1<'static>) {
                         period,
                         high_ticks,
                         &mut timer_running,
-                        &mut prev_high_ticks,
-                    );
+                    )
+                    .await;
 
                     {
                         let mut st = STATE.lock().await;
@@ -330,29 +378,19 @@ async fn pwm_task(mcpwm_periph: MCPWM0<'static>, gp1: GPIO1<'static>) {
                         st.total_steps = total_steps;
                     }
 
+                    if WAVE_GEN.load(Ordering::Acquire) != my_gen {
+                        break 'wave;
+                    }
+
                     let remain_ms = (dur_ms - elapsed_ms) as u64;
                     let wait_ms = remain_ms.min(WAVE_UPDATE_MS);
                     if let Either::Second(_) =
                         select(Timer::after_millis(wait_ms), CONFIG_CHANGED.wait()).await
                     {
-                        // Re-check if mode changed (or only master power changed)
-                        let still_same_wave = {
-                            let st = STATE.lock().await;
-                            matches!(st.mode, OutputMode::Waveform { .. })
-                                && st.total_steps == total_steps
-                        };
-                        // If a new WAVE/OFF/FREQ arrived, restart outer loop; if only POWER changed, keep going!
-                        if !still_same_wave {
+                        if WAVE_GEN.load(Ordering::Acquire) != my_gen {
                             break 'wave;
                         }
-                        // Check if step_idx was reset by a new WAVE command (handled via total_steps/flag)
-                        let reset_flag = {
-                            let st = STATE.lock().await;
-                            st.cur_step == 0
-                        };
-                        if reset_flag {
-                            break 'wave;
-                        }
+                        // Otherwise only MASTER_POWER changed -> continue loop immediately with new power!
                     }
                 }
             }
@@ -360,46 +398,42 @@ async fn pwm_task(mcpwm_periph: MCPWM0<'static>, gp1: GPIO1<'static>) {
     }
 }
 
-fn apply_pwm(
+async fn apply_pwm(
     timer0: &mut esp_hal::mcpwm::timer::Timer<0, MCPWM0<'static>>,
     pwm_pin: &mut esp_hal::mcpwm::operator::PwmPin<'static, MCPWM0<'static>, 0, true>,
     clock_cfg: &PeripheralClockConfig,
     period: u16,
     high_ticks: u16,
     timer_running: &mut bool,
-    prev_high_ticks: &mut u16,
 ) {
-    pwm_pin.set_timestamp(high_ticks);
+    if high_ticks == 0 {
+        // Safe silence: never call set_counter(0); let any in-progress <=2ms pulse finish, then stop.
+        stop_pwm_safely(timer0, pwm_pin, timer_running).await;
+        return;
+    }
 
     if !*timer_running {
+        // Starting cleanly from stopped (GPIO1 guaranteed LOW)
+        pwm_pin.set_actions(ACTIVE_ACTIONS);
+        pwm_pin.set_timestamp(high_ticks);
         let timer_cfg = clock_cfg
             .timer_clock_with_prescaler(period, PwmWorkingMode::Increase, TIMER_PRESCALER)
             .with_period_updating_method(PeriodUpdatingMethod::Immediately);
         timer0.set_counter(0, CounterDirection::Increasing);
         timer0.start(timer_cfg);
         *timer_running = true;
-        *prev_high_ticks = high_ticks;
         return;
     }
 
-    let cur_cnt = timer0.status().0;
-    // Safe instant jump if pin is guaranteed LOW (either previous pulse was 0 or counter > 2.2ms)
-    // and either waking from silence or current counter already passed the new period.
-    let safe_low = *prev_high_ticks == 0 || cur_cnt > (MAX_HIGH_TICKS + 10);
-    if safe_low && (*prev_high_ticks == 0 && high_ticks > 0 || cur_cnt > period) {
-        let timer_cfg = clock_cfg
-            .timer_clock_with_prescaler(period, PwmWorkingMode::Increase, TIMER_PRESCALER)
-            .with_period_updating_method(PeriodUpdatingMethod::Immediately);
-        timer0.set_counter(0, CounterDirection::Increasing);
-        timer0.start(timer_cfg);
-    } else {
-        // Seamless shadow update on TEZ (zero pulse stretching / zero glitches)
-        let timer_cfg = clock_cfg
-            .timer_clock_with_prescaler(period, PwmWorkingMode::Increase, TIMER_PRESCALER)
-            .with_period_updating_method(PeriodUpdatingMethod::TimerEqualsZero);
-        timer0.start(timer_cfg);
+    // Already running: seamless shadow update on TEZ (zero phase resets, zero pulse stretching!)
+    pwm_pin.set_timestamp(high_ticks);
+    unsafe {
+        MCPWM0::regs().timer(0).cfg0().write(|w| {
+            w.prescale().bits(TIMER_PRESCALER);
+            w.period().bits(period);
+            w.period_upmethod().bits(1) // TimerEqualsZero
+        });
     }
-    *prev_high_ticks = high_ticks;
 }
 
 #[embassy_executor::task]
@@ -495,6 +529,7 @@ async fn handle_command(line: &str, allow_dbg: bool, out: &mut String<160>) {
             st.mode = OutputMode::Off;
             st.cur_step = 0;
         }
+        WAVE_GEN.fetch_add(1, Ordering::AcqRel);
         CONFIG_CHANGED.signal(());
         let _ = out.push_str("OK OFF\r\n");
         return;
@@ -595,8 +630,9 @@ async fn handle_command(line: &str, allow_dbg: bool, out: &mut String<160>) {
                         steps,
                         looping: true,
                     };
-                    st.cur_step = 0; // force restart of waveform loop
+                    st.cur_step = 0;
                 }
+                WAVE_GEN.fetch_add(1, Ordering::AcqRel);
                 CONFIG_CHANGED.signal(());
                 let _ = core::write!(out, "OK PRESET {} steps\r\n", n);
             }
@@ -618,8 +654,9 @@ async fn handle_command(line: &str, allow_dbg: bool, out: &mut String<160>) {
                 {
                     let mut st = STATE.lock().await;
                     st.mode = OutputMode::Waveform { steps, looping };
-                    st.cur_step = 0; // signal waveform restart
+                    st.cur_step = 0;
                 }
+                WAVE_GEN.fetch_add(1, Ordering::AcqRel);
                 CONFIG_CHANGED.signal(());
                 let _ = core::write!(
                     out,
@@ -649,6 +686,7 @@ async fn handle_command(line: &str, allow_dbg: bool, out: &mut String<160>) {
                     st.mode = OutputMode::Off;
                     st.cur_step = 0;
                 }
+                WAVE_GEN.fetch_add(1, Ordering::AcqRel);
                 CONFIG_CHANGED.signal(());
                 let _ = out.push_str("OK OFF\r\n");
             } else if freq > MAX_FREQ_HZ as f32 {
@@ -661,6 +699,7 @@ async fn handle_command(line: &str, allow_dbg: bool, out: &mut String<160>) {
                     st.mode = OutputMode::Constant { freq_mhz };
                     st.cur_step = 0;
                 }
+                WAVE_GEN.fetch_add(1, Ordering::AcqRel);
                 CONFIG_CHANGED.signal(());
                 let master = MASTER_POWER.load(Ordering::Relaxed);
                 let (_, high_ticks) = calc_pwm_params(freq_mhz, 100, master);
