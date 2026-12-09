@@ -18,7 +18,7 @@ class WaveformView @JvmOverloads constructor(
 ) : View(context, attrs, defStyleAttr) {
 
     private var steps: List<WaveStep> = emptyList()
-    private var masterPower: Int = 40
+    private var masterPower: Int = 1
     private var energyLinear: Boolean = true
     private var playheadFraction: Float = -1f
 

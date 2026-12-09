@@ -48,7 +48,7 @@ class MainActivity : AppCompatActivity() {
     @Volatile
     private var deviceIp: String? = null
 
-    private var masterPower: Int = 40
+    private var masterPower: Int = 1
     private var energyLinear: Boolean = true
     private var lastPowerSendMs: Long = 0L
     private var manualFreqHz: Int = 60

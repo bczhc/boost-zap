@@ -104,8 +104,8 @@ impl SharedState {
     }
 }
 
-/// Global master intensity scale (0..=100%). Defaults to 40% on boot for comfortable start.
-static MASTER_POWER: AtomicU8 = AtomicU8::new(40);
+/// Global master intensity scale (0..=100%). Defaults to 1% on boot for safety.
+static MASTER_POWER: AtomicU8 = AtomicU8::new(1);
 /// True = perceptual energy-linear mapping (pulse_us ∝ sqrt(strength)), False = raw linear pulse_us.
 static ENERGY_LINEAR: AtomicBool = AtomicBool::new(true);
 /// Monotonic generation counter incremented on every mode/waveform switch (never by POWER/CURVE).
