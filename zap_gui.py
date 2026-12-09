@@ -42,7 +42,7 @@ class ZapGui:
         self.scale = scale
         apply_hidpi_scaling(self.root, self.scale)
 
-        self.root.title("Pico Zap 频率控制器")
+        self.root.title("ESP32-C6 Zap 频率控制器")
         self.root.resizable(True, True)
 
         self.ser: serial.Serial | None = None
@@ -168,7 +168,7 @@ class ZapGui:
         for i, p in enumerate(ports):
             desc = p.description or ""
             items.append(f"{p.device} - {desc}")
-            if "Pico" in desc or "ttyACM" in p.device:
+            if any(k in desc for k in ("Pico", "ESP", "Espressif", "JTAG")) or "ttyACM" in p.device or "ttyUSB" in p.device:
                 preferred_idx = i
         self.port_combo["values"] = items
         if items:
@@ -184,7 +184,9 @@ class ZapGui:
 
     def _auto_connect(self):
         sel = self.port_var.get()
-        if sel and ("Pico" in sel or "ttyACM" in sel):
+        if sel and (
+            any(k in sel for k in ("Pico", "ESP", "Espressif", "JTAG", "ttyACM", "ttyUSB"))
+        ):
             self._connect()
 
     def _connect(self):
