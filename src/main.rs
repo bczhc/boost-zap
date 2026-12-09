@@ -2,18 +2,27 @@
 #![no_main]
 
 use core::fmt::Write as _;
+use core::net::Ipv4Addr;
 use core::sync::atomic::{AtomicU32, Ordering};
 use embassy_executor::Spawner;
 use embassy_futures::select::{Either, select};
+use embassy_net::udp::{PacketMetadata, UdpSocket};
+use embassy_net::{IpEndpoint, Runner, StackResources};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
-use embassy_time::Timer;
+use embassy_time::{Duration, Timer};
 use embedded_io_async::{Read as _, Write as _};
 use esp_hal::clock::CpuClock;
 use esp_hal::gpio::{Level, Output, OutputConfig};
+use esp_hal::rng::Rng;
 use esp_hal::timer::timg::TimerGroup;
 use esp_hal::usb::usb_serial_jtag::UsbSerialJtag;
+use esp_radio::wifi::{
+    AuthenticationMethodConfig, Config as WifiConfig, Interface, WifiController,
+    sta::StationConfig,
+};
 use heapless::String;
+use static_cell::StaticCell;
 
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {
@@ -21,6 +30,11 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 }
 
 esp_bootloader_esp_idf::esp_app_desc!();
+
+const WIFI_SSID: &str = "bczhc2";
+const WIFI_PASSWORD: &str = "13579000";
+const UDP_PORT: u16 = 4210;
+const BEACON_PORT: u16 = 4211;
 
 /// Default 100 Hz -> 5000 us high, 5000 us low. 0 means output OFF (low).
 static HALF_PERIOD_US: AtomicU32 = AtomicU32::new(5000);
@@ -48,6 +62,71 @@ async fn zap_task(mut gp1: Output<'static>) {
             select(Timer::after_micros(half_us as u64), CONFIG_CHANGED.wait()).await
         {
             continue;
+        }
+    }
+}
+
+#[embassy_executor::task]
+async fn wifi_task(mut controller: WifiController<'static>) {
+    let station_config = WifiConfig::Station(
+        StationConfig::default()
+            .with_ssid(WIFI_SSID.try_into().unwrap())
+            .with_authentication(AuthenticationMethodConfig::Wpa2Personal(
+                WIFI_PASSWORD.try_into().unwrap(),
+            )),
+    );
+    let _ = controller.set_config(&station_config);
+
+    loop {
+        match controller.connect_async().await {
+            Ok(_) => {
+                let _ = controller.wait_for_disconnect_async().await;
+            }
+            Err(_) => {
+                Timer::after_secs(2).await;
+            }
+        }
+        Timer::after_millis(500).await;
+    }
+}
+
+#[embassy_executor::task]
+async fn net_task(mut runner: Runner<'static, Interface>) {
+    runner.run().await
+}
+
+#[embassy_executor::task]
+async fn usb_serial_task(mut usb_serial: UsbSerialJtag<'static, esp_hal::Async>) {
+    let mut rx_buf = [0u8; 64];
+    let mut line_buf = [0u8; 64];
+    let mut line_len = 0usize;
+    let mut resp = String::<48>::new();
+
+    loop {
+        match usb_serial.read(&mut rx_buf).await {
+            Ok(n) => {
+                for &b in &rx_buf[..n] {
+                    if b == b'\r' || b == b'\n' {
+                        if line_len > 0 {
+                            if let Ok(line) = core::str::from_utf8(&line_buf[..line_len]) {
+                                handle_command(line, &mut resp);
+                                if !resp.is_empty() {
+                                    let _ = usb_serial.write_all(resp.as_bytes()).await;
+                                    let _ = usb_serial.flush().await;
+                                }
+                            }
+                            line_len = 0;
+                        }
+                    } else if line_len < line_buf.len() {
+                        line_buf[line_len] = b;
+                        line_len += 1;
+                    }
+                }
+            }
+            Err(_) => {
+                line_len = 0;
+                Timer::after_millis(10).await;
+            }
         }
     }
 }
@@ -118,43 +197,76 @@ async fn main(spawner: Spawner) {
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
 
+    esp_alloc::heap_allocator!(size: 72 * 1024);
+
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
 
     let gp1 = Output::new(peripherals.GPIO1, Level::Low, OutputConfig::default());
     spawner.spawn(zap_task(gp1).unwrap());
 
-    let mut usb_serial = UsbSerialJtag::new(peripherals.USB_DEVICE).into_async();
+    let usb_serial = UsbSerialJtag::new(peripherals.USB_DEVICE).into_async();
+    spawner.spawn(usb_serial_task(usb_serial).unwrap());
 
-    let mut rx_buf = [0u8; 64];
-    let mut line_buf = [0u8; 64];
-    let mut line_len = 0usize;
+    let controller = WifiController::new(peripherals.WIFI, Default::default()).unwrap();
+    let sta_if = Interface::station();
+    spawner.spawn(wifi_task(controller).unwrap());
+
+    let rng = Rng::new();
+    let seed = ((rng.random() as u64) << 32) | (rng.random() as u64);
+
+    static RESOURCES: StaticCell<StackResources<3>> = StaticCell::new();
+    let (stack, runner) = embassy_net::new(
+        sta_if,
+        embassy_net::Config::dhcpv4(Default::default()),
+        RESOURCES.init(StackResources::new()),
+        seed,
+    );
+    spawner.spawn(net_task(runner).unwrap());
+
+    let mut rx_meta = [PacketMetadata::EMPTY; 4];
+    let mut rx_buf = [0u8; 512];
+    let mut tx_meta = [PacketMetadata::EMPTY; 4];
+    let mut tx_buf = [0u8; 512];
+    let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx_buf, &mut tx_meta, &mut tx_buf);
+    socket.bind(UDP_PORT).unwrap();
+
+    let mut pkt_buf = [0u8; 128];
     let mut resp = String::<48>::new();
+    let mut beacon = String::<48>::new();
+    let beacon_ep = IpEndpoint::new(Ipv4Addr::BROADCAST.into(), BEACON_PORT);
 
     loop {
-        match usb_serial.read(&mut rx_buf).await {
-            Ok(n) => {
-                for &b in &rx_buf[..n] {
-                    if b == b'\r' || b == b'\n' {
-                        if line_len > 0 {
-                            if let Ok(line) = core::str::from_utf8(&line_buf[..line_len]) {
-                                handle_command(line, &mut resp);
-                                if !resp.is_empty() {
-                                    let _ = usb_serial.write_all(resp.as_bytes()).await;
-                                    let _ = usb_serial.flush().await;
-                                }
-                            }
-                            line_len = 0;
+        match select(
+            socket.recv_from(&mut pkt_buf),
+            Timer::after(Duration::from_secs(2)),
+        )
+        .await
+        {
+            Either::First(Ok((n, meta))) => {
+                if let Ok(text) = core::str::from_utf8(&pkt_buf[..n]) {
+                    for line in text.lines() {
+                        handle_command(line, &mut resp);
+                        if !resp.is_empty() {
+                            let _ = socket.send_to(resp.as_bytes(), meta.endpoint).await;
                         }
-                    } else if line_len < line_buf.len() {
-                        line_buf[line_len] = b;
-                        line_len += 1;
                     }
                 }
             }
-            Err(_) => {
-                line_len = 0;
-                Timer::after_millis(10).await;
+            Either::First(Err(_)) => {
+                Timer::after_millis(50).await;
+            }
+            Either::Second(_) => {
+                if stack.is_config_up() {
+                    beacon.clear();
+                    let half_us = HALF_PERIOD_US.load(Ordering::Relaxed);
+                    if half_us == 0 {
+                        let _ = beacon.push_str("BOOSTZAP OFF\n");
+                    } else {
+                        let _ = core::write!(beacon, "BOOSTZAP {}us\n", half_us);
+                    }
+                    let _ = socket.send_to(beacon.as_bytes(), beacon_ep).await;
+                }
             }
         }
     }

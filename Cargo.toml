@@ -7,15 +7,19 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 esp-hal = { version = "~1.2.2", features = ["esp32c6", "unstable"] }
-esp-rtos = { version = "0.4.0", features = ["embassy", "esp32c6"] }
+esp-rtos = { version = "0.4.0", features = ["embassy", "esp32c6", "esp-alloc", "esp-radio"] }
 esp-bootloader-esp-idf = { version = "0.6.0", features = ["esp32c6"] }
+esp-alloc = "0.11.0"
+esp-radio = { version = "1.0.0-beta.1", features = ["esp32c6", "wifi", "esp-alloc"] }
 
 embassy-executor = { version = "0.10.0", features = [] }
 embassy-time = "0.5.0"
 embassy-sync = "0.8.0"
 embassy-futures = "0.1.2"
+embassy-net = { version = "0.9.1", features = ["proto-ipv4", "udp", "dhcpv4", "medium-ethernet"] }
 embedded-io-async = "0.7.0"
 heapless = "0.9.3"
+static_cell = "2.1.1"
 
 [profile.dev]
 opt-level = "s"
