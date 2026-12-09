@@ -55,6 +55,7 @@ class MainActivity : AppCompatActivity() {
 
     private val builtInPresets = BuiltInWaveforms.list()
     private val customPresets = mutableListOf<WaveformPreset>()
+    private var selectedCategory: String = BuiltInWaveforms.CAT_ALL
     private var activePresetId: String = "builtin_breathing"
     private var currentWaveName: String = "呼吸起伏"
     private val editingSteps = mutableListOf<WaveStep>()
@@ -358,7 +359,7 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "当前波形为空，请先添加段落", Toast.LENGTH_SHORT).show()
             return
         }
-        val tmp = WaveformPreset("tmp", currentWaveName, "", false, editingSteps)
+        val tmp = WaveformPreset("tmp", currentWaveName, "", BuiltInWaveforms.CAT_CUSTOM, false, editingSteps)
         sendCommand(tmp.toCommand(looping))
 
         isPlayingWave = true
@@ -380,12 +381,75 @@ class MainActivity : AppCompatActivity() {
         sendCommand(hz.toString())
     }
 
+    private fun refreshCategoryFilterUi() {
+        binding.categoryFilterContainer.removeAllViews()
+        val allPresets = builtInPresets + customPresets
+        for (cat in BuiltInWaveforms.categories) {
+            val count = when (cat) {
+                BuiltInWaveforms.CAT_ALL -> allPresets.size
+                BuiltInWaveforms.CAT_CUSTOM -> customPresets.size
+                else -> builtInPresets.count { it.category == cat }
+            }
+            val selected = cat == selectedCategory
+            val btn = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+                text = "$cat ($count)"
+                textSize = 12f
+                minWidth = 0
+                minimumWidth = 0
+                minHeight = dp(32)
+                minimumHeight = dp(32)
+                insetTop = 0
+                insetBottom = 0
+                setPadding(dp(12), dp(4), dp(12), dp(4))
+                cornerRadius = dp(16)
+                if (selected) {
+                    backgroundTintList = ColorStateList.valueOf(Color.parseColor("#164E63"))
+                    setTextColor(Color.parseColor("#22D3EE"))
+                    strokeColor = ColorStateList.valueOf(Color.parseColor("#22D3EE"))
+                } else {
+                    backgroundTintList = ColorStateList.valueOf(Color.parseColor("#161B22"))
+                    setTextColor(Color.parseColor("#9CA3AF"))
+                    strokeColor = ColorStateList.valueOf(Color.parseColor("#2D3748"))
+                }
+                val lp = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                )
+                lp.setMargins(0, 0, dp(6), 0)
+                layoutParams = lp
+                setOnClickListener {
+                    selectedCategory = cat
+                    refreshWaveLibraryUi()
+                }
+            }
+            binding.categoryFilterContainer.addView(btn)
+        }
+    }
+
     private fun refreshWaveLibraryUi() {
+        refreshCategoryFilterUi()
         binding.waveLibraryGrid.removeAllViews()
         val allPresets = builtInPresets + customPresets
+        val filtered = when (selectedCategory) {
+            BuiltInWaveforms.CAT_ALL -> allPresets
+            BuiltInWaveforms.CAT_CUSTOM -> customPresets
+            else -> builtInPresets.filter { it.category == selectedCategory }
+        }
+
+        if (filtered.isEmpty()) {
+            val emptyTv = TextView(this).apply {
+                text = "还没有自定义波形，去「波形编排」保存一个吧"
+                setTextColor(Color.parseColor("#9CA3AF"))
+                textSize = 13f
+                setPadding(dp(8), dp(24), dp(8), dp(24))
+                gravity = Gravity.CENTER
+            }
+            binding.waveLibraryGrid.addView(emptyTv)
+            return
+        }
 
         var row: LinearLayout? = null
-        for ((i, preset) in allPresets.withIndex()) {
+        for ((i, preset) in filtered.withIndex()) {
             if (i % 2 == 0) {
                 row = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
@@ -479,7 +543,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         // Fill trailing spacer if odd count
-        if (allPresets.size % 2 == 1) {
+        if (filtered.size % 2 == 1) {
             val spacer = View(this).apply {
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
                     setMargins(dp(4), 0, 0, 0)
@@ -719,6 +783,7 @@ class MainActivity : AppCompatActivity() {
                             id = targetId,
                             name = name,
                             subtitle = String.format("自定义 · %d段 · %.1fs", copied.size, totalSec),
+                            category = BuiltInWaveforms.CAT_CUSTOM,
                             builtIn = false,
                             steps = copied,
                         )

@@ -348,7 +348,7 @@
                     app:cornerRadius="10dp" />
             </LinearLayout>
 
-            <!-- Tab 1: 波形库 (两列卡片网格) -->
+            <!-- Tab 1: 波形库 (分类筛选 + 两列整齐卡片网格) -->
             <LinearLayout
                 android:id="@+id/panelLibrary"
                 android:layout_width="match_parent"
@@ -356,10 +356,23 @@
                 android:orientation="vertical"
                 android:layout_marginBottom="12dp">
 
+                <HorizontalScrollView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:scrollbars="none"
+                    android:layout_marginBottom="8dp">
+
+                    <LinearLayout
+                        android:id="@+id/categoryFilterContainer"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:orientation="horizontal" />
+                </HorizontalScrollView>
+
                 <TextView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:text="点击卡片即刻播放；长按自定义波形可删除"
+                    android:text="点击卡片即刻播放；长按「我的」自定义波形可删除"
                     android:textColor="@color/text_secondary"
                     android:textSize="12sp"
                     android:layout_marginBottom="8dp" />
