@@ -14,11 +14,22 @@ data class WaveStep(
     fun toProtocolToken(): String = "$durationMs,$freqStartHz,$freqEndHz,$ampStart,$ampEnd"
 
     fun copyStep(): WaveStep = copy()
+
+    fun shapeTag(): String = when {
+        ampStart == 0 && ampEnd == 0 -> "停顿"
+        ampEnd > ampStart && freqEndHz != freqStartHz -> "渐强变频"
+        ampEnd < ampStart && freqEndHz != freqStartHz -> "渐弱变频"
+        ampEnd > ampStart -> "渐强"
+        ampEnd < ampStart -> "渐弱"
+        freqEndHz != freqStartHz -> "变频"
+        else -> "恒定"
+    }
 }
 
 data class WaveformPreset(
     val id: String,
     var name: String,
+    val subtitle: String,
     val builtIn: Boolean,
     val steps: MutableList<WaveStep>,
 ) {
@@ -33,11 +44,23 @@ data class WaveformPreset(
     fun deepCopySteps(): MutableList<WaveStep> = steps.map { it.copyStep() }.toMutableList()
 }
 
+object FeelHelper {
+    fun describeFreq(hz: Int): String = when {
+        hz <= 0 -> "已停止"
+        hz <= 8 -> "慢速敲击"
+        hz <= 20 -> "拍打脉冲"
+        hz <= 60 -> "酥麻震动"
+        hz <= 140 -> "绵密揉捏"
+        else -> "细密紧绷"
+    }
+}
+
 object BuiltInWaveforms {
     fun list(): List<WaveformPreset> = listOf(
         WaveformPreset(
             id = "builtin_breathing",
-            name = "呼吸",
+            name = "呼吸起伏",
+            subtitle = "温柔渐强渐弱 · 60Hz",
             builtIn = true,
             steps = mutableListOf(
                 WaveStep(1500, 60, 60, 0, 100),
@@ -47,7 +70,8 @@ object BuiltInWaveforms {
         ),
         WaveformPreset(
             id = "builtin_tide",
-            name = "潮汐",
+            name = "潮汐海浪",
+            subtitle = "频率强度同步涌动",
             builtIn = true,
             steps = mutableListOf(
                 WaveStep(2000, 20, 120, 20, 100),
@@ -56,7 +80,8 @@ object BuiltInWaveforms {
         ),
         WaveformPreset(
             id = "builtin_heartbeat",
-            name = "心跳",
+            name = "心跳双击",
+            subtitle = "咚-咚 节奏停顿 · 40Hz",
             builtIn = true,
             steps = mutableListOf(
                 WaveStep(120, 40, 40, 85, 85),
@@ -68,6 +93,7 @@ object BuiltInWaveforms {
         WaveformPreset(
             id = "builtin_tapping",
             name = "阶梯敲击",
+            subtitle = "由慢到快三档拍打",
             builtIn = true,
             steps = mutableListOf(
                 WaveStep(1000, 4, 4, 90, 90),
@@ -79,6 +105,7 @@ object BuiltInWaveforms {
         WaveformPreset(
             id = "builtin_sawtooth",
             name = "锯齿冲击",
+            subtitle = "持续加速攀升骤停",
             builtIn = true,
             steps = mutableListOf(
                 WaveStep(1200, 30, 200, 15, 100),
@@ -88,6 +115,7 @@ object BuiltInWaveforms {
         WaveformPreset(
             id = "builtin_massage",
             name = "渐进按摩",
+            subtitle = "舒缓推拿揉捏循环",
             builtIn = true,
             steps = mutableListOf(
                 WaveStep(1500, 15, 80, 30, 85),
@@ -128,7 +156,16 @@ object WaveformStore {
                     )
                 }
                 if (steps.isNotEmpty()) {
-                    result.add(WaveformPreset(id, name, builtIn = false, steps = steps))
+                    val totalSec = steps.sumOf { it.durationMs } / 1000.0
+                    result.add(
+                        WaveformPreset(
+                            id = id,
+                            name = name,
+                            subtitle = String.format("自定义 · %d段 · %.1fs", steps.size, totalSec),
+                            builtIn = false,
+                            steps = steps,
+                        )
+                    )
                 }
             }
         } catch (_: Exception) {

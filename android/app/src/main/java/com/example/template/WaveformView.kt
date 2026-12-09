@@ -4,8 +4,10 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.DashPathEffect
+import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.Shader
 import android.util.AttributeSet
 import android.view.View
 
@@ -17,58 +19,65 @@ class WaveformView @JvmOverloads constructor(
 
     private var steps: List<WaveStep> = emptyList()
     private var masterPower: Int = 50
-    private var playheadFraction: Float = -1f // < 0 means hidden
+    private var playheadFraction: Float = -1f
 
-    private val bgPaint = Paint().apply {
-        color = Color.parseColor("#161B22")
+    private val density = resources.displayMetrics.density
+
+    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#0B0F14")
         style = Paint.Style.FILL
     }
 
+    private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#253041")
+        strokeWidth = 1.2f * density
+        style = Paint.Style.STROKE
+    }
+
     private val gridPaint = Paint().apply {
-        color = Color.parseColor("#30363D")
-        strokeWidth = 2f
+        color = Color.parseColor("#1E293B")
+        strokeWidth = 1f * density
         style = Paint.Style.STROKE
     }
 
     private val segDividerPaint = Paint().apply {
-        color = Color.parseColor("#44586E")
-        strokeWidth = 2f
+        color = Color.parseColor("#334155")
+        strokeWidth = 1f * density
         style = Paint.Style.STROKE
-        pathEffect = DashPathEffect(floatArrayOf(8f, 8f), 0f)
+        pathEffect = DashPathEffect(floatArrayOf(4f * density, 4f * density), 0f)
     }
 
     private val rawAmpFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#2438BDF8")
+        color = Color.parseColor("#1838BDF8")
         style = Paint.Style.FILL
     }
 
     private val effAmpFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#5506B6D4")
         style = Paint.Style.FILL
     }
 
     private val effAmpStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#22D3EE")
-        strokeWidth = 5f
+        strokeWidth = 2.4f * density
         style = Paint.Style.STROKE
     }
 
     private val freqStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#F59E0B")
-        strokeWidth = 3.5f
+        strokeWidth = 1.8f * density
         style = Paint.Style.STROKE
-        pathEffect = DashPathEffect(floatArrayOf(12f, 8f), 0f)
+        pathEffect = DashPathEffect(floatArrayOf(6f * density, 4f * density), 0f)
     }
 
     private val playheadPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#F43F5E")
-        strokeWidth = 5f
+        color = Color.parseColor("#FB7185")
+        strokeWidth = 2.4f * density
         style = Paint.Style.STROKE
     }
 
     private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#8B949E")
-        textSize = 28f
+        color = Color.parseColor("#94A3B8")
+        textSize = 11f * density
     }
 
     fun setWaveform(newSteps: List<WaveStep>, power: Int) {
@@ -93,29 +102,47 @@ class WaveformView @JvmOverloads constructor(
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
 
-        val padL = 16f
-        val padR = 16f
-        val padT = 36f
-        val padB = 34f
+        val radius = 14f * density
+        val padL = 12f * density
+        val padR = 12f * density
+        val padT = 26f * density
+        val padB = 24f * density
         val plotW = (w - padL - padR).coerceAtLeast(1f)
         val plotH = (h - padT - padB).coerceAtLeast(1f)
         val bottomY = padT + plotH
 
-        canvas.drawRoundRect(0f, 0f, w, h, 18f, 18f, bgPaint)
+        canvas.drawRoundRect(0f, 0f, w, h, radius, radius, bgPaint)
+        canvas.drawRoundRect(
+            density * 0.6f,
+            density * 0.6f,
+            w - density * 0.6f,
+            h - density * 0.6f,
+            radius,
+            radius,
+            borderPaint,
+        )
 
-        // Horizontal grid lines (0%, 50%, 100%)
         for (pct in listOf(0f, 0.5f, 1f)) {
             val y = bottomY - plotH * pct
             canvas.drawLine(padL, y, padL + plotW, y, gridPaint)
         }
 
-        // Legend
-        canvas.drawText("青:强度(脉宽)  橙虚:频率(Hz)", padL + 4f, 26f, labelPaint)
+        canvas.drawText("■ 青色: 充能强度(脉宽)   --- 橙色: 脉冲频率(Hz)", padL, 17f * density, labelPaint)
 
         if (steps.isEmpty()) {
-            canvas.drawText("暂无波形段，请点击添加", padL + 24f, padT + plotH * 0.5f, labelPaint)
+            canvas.drawText("暂无波形段，请在「波形编排」中添加", padL + 10f * density, padT + plotH * 0.5f, labelPaint)
             return
         }
+
+        effAmpFillPaint.shader = LinearGradient(
+            0f,
+            padT,
+            0f,
+            bottomY,
+            Color.parseColor("#6622D3EE"),
+            Color.parseColor("#0822D3EE"),
+            Shader.TileMode.CLAMP,
+        )
 
         val totalMs = steps.sumOf { it.durationMs }.coerceAtLeast(1).toFloat()
         val maxFreq = steps.maxOf { maxOf(it.freqStartHz, it.freqEndHz) }.coerceAtLeast(100).toFloat()
@@ -181,16 +208,14 @@ class WaveformView @JvmOverloads constructor(
         canvas.drawPath(freqLinePath, freqStrokePaint)
         canvas.drawPath(effLinePath, effAmpStrokePaint)
 
-        // Bottom time axis label
         val totalSec = totalMs / 1000f
         canvas.drawText(
-            String.format("总时长 %.2fs | 峰值频率 %.0fHz | 总强度 %d%%", totalSec, maxFreq, masterPower),
-            padL + 4f,
-            h - 8f,
+            String.format("周期 %.2fs  ·  最高 %.0fHz  ·  上限 %d%% (%dμs)", totalSec, maxFreq, masterPower, masterPower * 20),
+            padL,
+            h - 7f * density,
             labelPaint,
         )
 
-        // Playhead
         if (playheadFraction in 0f..1f) {
             val px = padL + playheadFraction * plotW
             canvas.drawLine(px, padT, px, bottomY, playheadPaint)

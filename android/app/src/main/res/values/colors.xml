@@ -1,5 +1,14 @@
 <resources>
     <color name="black">#FF000000</color>
     <color name="white">#FFFFFFFF</color>
-    <color name="background">#E9EDF3</color>
+    <color name="background">#0D1117</color>
+    <color name="surface">#161B22</color>
+    <color name="surface_elevated">#1F2937</color>
+    <color name="stroke_subtle">#2D3748</color>
+    <color name="accent_cyan">#22D3EE</color>
+    <color name="accent_amber">#F59E0B</color>
+    <color name="danger_red">#EF4444</color>
+    <color name="success_green">#10B981</color>
+    <color name="text_primary">#F3F4F6</color>
+    <color name="text_secondary">#9CA3AF</color>
 </resources>
