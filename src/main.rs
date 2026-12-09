@@ -9,6 +9,7 @@ use embassy_futures::select::{Either, select};
 use embassy_net::udp::{PacketMetadata, UdpSocket};
 use embassy_net::{IpEndpoint, Runner, StackResources};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::mutex::Mutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Timer};
 use embedded_io_async::{Read as _, Write as _};
@@ -36,9 +37,17 @@ const WIFI_PASSWORD: &str = "13579000";
 const UDP_PORT: u16 = 4210;
 const BEACON_PORT: u16 = 4211;
 
-/// Default 100 Hz -> 5000 us high, 5000 us low. 0 means output OFF (low).
-static HALF_PERIOD_US: AtomicU32 = AtomicU32::new(5000);
+/// Default 0 Hz (OFF, low). > 0 means half-period in microseconds.
+static HALF_PERIOD_US: AtomicU32 = AtomicU32::new(0);
 static CONFIG_CHANGED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+static WIFI_STATUS: Mutex<CriticalSectionRawMutex, String<96>> = Mutex::new(String::new());
+static IP_PACKED: AtomicU32 = AtomicU32::new(0);
+
+async fn set_wifi_status(msg: &str) {
+    let mut s = WIFI_STATUS.lock().await;
+    s.clear();
+    let _ = s.push_str(msg);
+}
 
 #[embassy_executor::task]
 async fn zap_task(mut gp1: Output<'static>) {
@@ -75,14 +84,29 @@ async fn wifi_task(mut controller: WifiController<'static>) {
                 WIFI_PASSWORD.try_into().unwrap(),
             )),
     );
-    let _ = controller.set_config(&station_config);
+    if let Err(e) = controller.set_config(&station_config) {
+        let mut msg = String::<96>::new();
+        let _ = core::write!(msg, "set_config err: {:?}", e);
+        set_wifi_status(&msg).await;
+        return;
+    }
 
     loop {
+        set_wifi_status("connecting...").await;
         match controller.connect_async().await {
             Ok(_) => {
-                let _ = controller.wait_for_disconnect_async().await;
+                set_wifi_status("connected (waiting DHCP)").await;
+                let res = controller.wait_for_disconnect_async().await;
+                IP_PACKED.store(0, Ordering::Relaxed);
+                let mut msg = String::<96>::new();
+                let _ = core::write!(msg, "disconnected: {:?}", res);
+                set_wifi_status(&msg).await;
             }
-            Err(_) => {
+            Err(e) => {
+                IP_PACKED.store(0, Ordering::Relaxed);
+                let mut msg = String::<96>::new();
+                let _ = core::write!(msg, "connect err: {:?}", e);
+                set_wifi_status(&msg).await;
                 Timer::after_secs(2).await;
             }
         }
@@ -100,7 +124,7 @@ async fn usb_serial_task(mut usb_serial: UsbSerialJtag<'static, esp_hal::Async>)
     let mut rx_buf = [0u8; 64];
     let mut line_buf = [0u8; 64];
     let mut line_len = 0usize;
-    let mut resp = String::<48>::new();
+    let mut resp = String::<128>::new();
 
     loop {
         match usb_serial.read(&mut rx_buf).await {
@@ -109,7 +133,27 @@ async fn usb_serial_task(mut usb_serial: UsbSerialJtag<'static, esp_hal::Async>)
                     if b == b'\r' || b == b'\n' {
                         if line_len > 0 {
                             if let Ok(line) = core::str::from_utf8(&line_buf[..line_len]) {
-                                handle_command(line, &mut resp);
+                                if line.trim().eq_ignore_ascii_case("WIFI") {
+                                    resp.clear();
+                                    let st = WIFI_STATUS.lock().await;
+                                    let ip = IP_PACKED.load(Ordering::Relaxed);
+                                    if ip == 0 {
+                                        let _ = core::write!(resp, "WIFI {} (no IP)\r\n", st.as_str());
+                                    } else {
+                                        let oct = ip.to_be_bytes();
+                                        let _ = core::write!(
+                                            resp,
+                                            "WIFI {} IP={}.{}.{}.{}\r\n",
+                                            st.as_str(),
+                                            oct[0],
+                                            oct[1],
+                                            oct[2],
+                                            oct[3]
+                                        );
+                                    }
+                                } else {
+                                    handle_command(line, &mut resp);
+                                }
                                 if !resp.is_empty() {
                                     let _ = usb_serial.write_all(resp.as_bytes()).await;
                                     let _ = usb_serial.flush().await;
@@ -131,7 +175,7 @@ async fn usb_serial_task(mut usb_serial: UsbSerialJtag<'static, esp_hal::Async>)
     }
 }
 
-fn handle_command(line: &str, out: &mut String<48>) {
+fn handle_command(line: &str, out: &mut String<128>) {
     out.clear();
     let cmd = line.trim();
     if cmd.is_empty() {
@@ -232,11 +276,15 @@ async fn main(spawner: Spawner) {
     socket.bind(UDP_PORT).unwrap();
 
     let mut pkt_buf = [0u8; 128];
-    let mut resp = String::<48>::new();
+    let mut resp = String::<128>::new();
     let mut beacon = String::<48>::new();
     let beacon_ep = IpEndpoint::new(Ipv4Addr::BROADCAST.into(), BEACON_PORT);
 
     loop {
+        if let Some(cfg) = stack.config_v4() {
+            let ip_u32 = u32::from_be_bytes(cfg.address.address().octets());
+            IP_PACKED.store(ip_u32, Ordering::Relaxed);
+        }
         match select(
             socket.recv_from(&mut pkt_buf),
             Timer::after(Duration::from_secs(2)),
