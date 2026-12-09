@@ -14,7 +14,10 @@ use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Timer};
 use embedded_io_async::{Read as _, Write as _};
 use esp_hal::clock::CpuClock;
-use esp_hal::gpio::{Level, Output, OutputConfig};
+use esp_hal::mcpwm::operator::PwmPinConfig;
+use esp_hal::mcpwm::timer::PwmWorkingMode;
+use esp_hal::mcpwm::{McPwm, PeripheralClockConfig};
+use esp_hal::peripherals::{GPIO1, MCPWM0};
 use esp_hal::rng::Rng;
 use esp_hal::timer::timg::TimerGroup;
 use esp_hal::usb::usb_serial_jtag::UsbSerialJtag;
@@ -36,9 +39,11 @@ const WIFI_SSID: &str = "bczhc2";
 const WIFI_PASSWORD: &str = "13579000";
 const UDP_PORT: u16 = 4210;
 const BEACON_PORT: u16 = 4211;
+const PULSE_HIGH_US: u32 = 2000;
+const MAX_FREQ_HZ: f32 = 400.0;
 
-/// Default 0 Hz (OFF, low). > 0 means half-period in microseconds.
-static HALF_PERIOD_US: AtomicU32 = AtomicU32::new(0);
+/// Frequency in millihertz (mHz). 0 means output OFF (low).
+static TARGET_FREQ_MHZ: AtomicU32 = AtomicU32::new(0);
 static CONFIG_CHANGED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static WIFI_STATUS: Mutex<CriticalSectionRawMutex, String<96>> = Mutex::new(String::new());
 static IP_PACKED: AtomicU32 = AtomicU32::new(0);
@@ -49,29 +54,49 @@ async fn set_wifi_status(msg: &str) {
     let _ = s.push_str(msg);
 }
 
+/// Hardware MCPWM task: generates an exact 2 ms high pulse at the requested frequency
+/// without any CPU/Wi-Fi interrupt jitter.
 #[embassy_executor::task]
-async fn zap_task(mut gp1: Output<'static>) {
+async fn pwm_task(mcpwm_periph: MCPWM0<'static>, gp1: GPIO1<'static>) {
+    // 160 MHz / (159 + 1) = 1 MHz peripheral clock (1 us base tick)
+    let clock_cfg = PeripheralClockConfig::with_prescaler(159);
+    let mut mcpwm = McPwm::new(mcpwm_periph, clock_cfg);
+    mcpwm.operator0.set_timer(&mcpwm.timer0);
+    let mut pwm_pin = mcpwm
+        .operator0
+        .with_pin_a(gp1, PwmPinConfig::UP_ACTIVE_HIGH);
+    pwm_pin.set_timestamp(0);
+
     loop {
-        let half_us = HALF_PERIOD_US.load(Ordering::Relaxed);
-        if half_us == 0 {
-            gp1.set_low();
-            CONFIG_CHANGED.wait().await;
-            continue;
+        let freq_mhz = TARGET_FREQ_MHZ.load(Ordering::Relaxed);
+        if freq_mhz == 0 {
+            pwm_pin.set_timestamp(0);
+            Timer::after_millis(3).await;
+            mcpwm.timer0.stop();
+        } else {
+            let freq = freq_mhz as f32 / 1000.0;
+            let (timer_prescaler, tick_hz, high_ticks) = if freq >= 2.0 {
+                // 10 us per tick -> 2 ms = 200 ticks
+                (9u8, 100_000.0_f32, 200u16)
+            } else {
+                // 100 us per tick -> 2 ms = 20 ticks
+                (99u8, 10_000.0_f32, 20u16)
+            };
+
+            let period_ticks = ((tick_hz / freq + 0.5) as u32)
+                .clamp((high_ticks as u32) + 2, u16::MAX as u32 + 1);
+            let period = (period_ticks - 1) as u16;
+
+            pwm_pin.set_timestamp(high_ticks);
+            let timer_cfg = clock_cfg.timer_clock_with_prescaler(
+                period,
+                PwmWorkingMode::Increase,
+                timer_prescaler,
+            );
+            mcpwm.timer0.start(timer_cfg);
         }
 
-        gp1.set_high();
-        if let Either::Second(_) =
-            select(Timer::after_micros(half_us as u64), CONFIG_CHANGED.wait()).await
-        {
-            continue;
-        }
-
-        gp1.set_low();
-        if let Either::Second(_) =
-            select(Timer::after_micros(half_us as u64), CONFIG_CHANGED.wait()).await
-        {
-            continue;
-        }
+        CONFIG_CHANGED.wait().await;
     }
 }
 
@@ -138,7 +163,8 @@ async fn usb_serial_task(mut usb_serial: UsbSerialJtag<'static, esp_hal::Async>)
                                     let st = WIFI_STATUS.lock().await;
                                     let ip = IP_PACKED.load(Ordering::Relaxed);
                                     if ip == 0 {
-                                        let _ = core::write!(resp, "WIFI {} (no IP)\r\n", st.as_str());
+                                        let _ =
+                                            core::write!(resp, "WIFI {} (no IP)\r\n", st.as_str());
                                     } else {
                                         let oct = ip.to_be_bytes();
                                         let _ = core::write!(
@@ -183,7 +209,7 @@ fn handle_command(line: &str, out: &mut String<128>) {
     }
 
     if cmd.eq_ignore_ascii_case("OFF") || cmd.eq_ignore_ascii_case("STOP") {
-        HALF_PERIOD_US.store(0, Ordering::Relaxed);
+        TARGET_FREQ_MHZ.store(0, Ordering::Relaxed);
         CONFIG_CHANGED.signal(());
         let _ = out.push_str("OK OFF\r\n");
         return;
@@ -195,11 +221,19 @@ fn handle_command(line: &str, out: &mut String<128>) {
     }
 
     if cmd.eq_ignore_ascii_case("STATUS") {
-        let half_us = HALF_PERIOD_US.load(Ordering::Relaxed);
-        if half_us == 0 {
+        let freq_mhz = TARGET_FREQ_MHZ.load(Ordering::Relaxed);
+        if freq_mhz == 0 {
             let _ = out.push_str("STATUS OFF\r\n");
         } else {
-            let _ = core::write!(out, "STATUS {}us\r\n", half_us);
+            let hz_int = freq_mhz / 1000;
+            let hz_frac = freq_mhz % 1000;
+            let _ = core::write!(
+                out,
+                "STATUS {}.{:03}Hz (pulse={}us)\r\n",
+                hz_int,
+                hz_frac,
+                PULSE_HIGH_US
+            );
         }
         return;
     }
@@ -219,15 +253,25 @@ fn handle_command(line: &str, out: &mut String<128>) {
     match freq_str.parse::<f32>() {
         Ok(freq) if freq.is_finite() && freq >= 0.0 => {
             if freq == 0.0 {
-                HALF_PERIOD_US.store(0, Ordering::Relaxed);
+                TARGET_FREQ_MHZ.store(0, Ordering::Relaxed);
                 CONFIG_CHANGED.signal(());
                 let _ = out.push_str("OK OFF\r\n");
+            } else if freq > MAX_FREQ_HZ {
+                let _ = out.push_str("ERR max 400Hz\r\n");
             } else {
-                let half_us = (500_000.0_f32 / freq + 0.5) as u32;
-                let half_us = half_us.clamp(10, 3_600_000_000);
-                HALF_PERIOD_US.store(half_us, Ordering::Relaxed);
+                let freq_mhz = ((freq * 1000.0) + 0.5) as u32;
+                let freq_mhz = freq_mhz.clamp(200, 400_000);
+                TARGET_FREQ_MHZ.store(freq_mhz, Ordering::Relaxed);
                 CONFIG_CHANGED.signal(());
-                let _ = core::write!(out, "OK {}us\r\n", half_us);
+                let hz_int = freq_mhz / 1000;
+                let hz_frac = freq_mhz % 1000;
+                let _ = core::write!(
+                    out,
+                    "OK {}.{:03}Hz (pulse={}us)\r\n",
+                    hz_int,
+                    hz_frac,
+                    PULSE_HIGH_US
+                );
             }
         }
         _ => {
@@ -246,8 +290,8 @@ async fn main(spawner: Spawner) {
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
 
-    let gp1 = Output::new(peripherals.GPIO1, Level::Low, OutputConfig::default());
-    spawner.spawn(zap_task(gp1).unwrap());
+    spawner
+        .spawn(pwm_task(peripherals.MCPWM0, peripherals.GPIO1).unwrap());
 
     let usb_serial = UsbSerialJtag::new(peripherals.USB_DEVICE).into_async();
     spawner.spawn(usb_serial_task(usb_serial).unwrap());
@@ -307,11 +351,16 @@ async fn main(spawner: Spawner) {
             Either::Second(_) => {
                 if stack.is_config_up() {
                     beacon.clear();
-                    let half_us = HALF_PERIOD_US.load(Ordering::Relaxed);
-                    if half_us == 0 {
+                    let freq_mhz = TARGET_FREQ_MHZ.load(Ordering::Relaxed);
+                    if freq_mhz == 0 {
                         let _ = beacon.push_str("BOOSTZAP OFF\n");
                     } else {
-                        let _ = core::write!(beacon, "BOOSTZAP {}us\n", half_us);
+                        let _ = core::write!(
+                            beacon,
+                            "BOOSTZAP {}.{:03}Hz\n",
+                            freq_mhz / 1000,
+                            freq_mhz % 1000
+                        );
                     }
                     let _ = socket.send_to(beacon.as_bytes(), beacon_ep).await;
                 }

@@ -89,7 +89,7 @@ class ZapGui:
         )
 
         # --- 频率控制区 ---
-        freq_frame = ttk.LabelFrame(main, text="频率控制 (50% 占空比)", padding=pad)
+        freq_frame = ttk.LabelFrame(main, text="频率控制 (固定 2ms 高电平脉冲)", padding=pad)
         freq_frame.grid(row=1, column=0, sticky="ew", pady=(0, pad))
         freq_frame.columnconfigure(0, weight=1)
 
@@ -113,7 +113,7 @@ class ZapGui:
         self.slider = ttk.Scale(
             freq_frame,
             from_=1,
-            to=1000,
+            to=400,
             orient="horizontal",
             variable=self.slider_var,
             command=self._on_slider_move,
@@ -123,7 +123,7 @@ class ZapGui:
 
         preset_row = ttk.Frame(freq_frame)
         preset_row.grid(row=2, column=0, sticky="ew", pady=(0, small_pad))
-        for hz in (1, 10, 50, 100, 250, 500, 1000):
+        for hz in (1, 5, 10, 25, 50, 100, 200, 400):
             ttk.Button(
                 preset_row,
                 text=f"{hz}Hz",
@@ -131,7 +131,7 @@ class ZapGui:
                 command=lambda v=hz: self.set_freq(v),
             ).pack(side="left", padx=2)
 
-        self.period_var = tk.StringVar(value="周期: 10.000 ms (高 5.000 ms / 低 5.000 ms)")
+        self.period_var = tk.StringVar(value="周期: 10.000 ms (高 2.000 ms / 低 8.000 ms)")
         ttk.Label(freq_frame, textvariable=self.period_var).grid(
             row=3, column=0, sticky="w"
         )
@@ -219,12 +219,12 @@ class ZapGui:
 
     def _update_period_label(self, freq: float):
         if freq <= 0:
-            self.period_var.set("输出已停止 (GP1 = 低电平)")
+            self.period_var.set("输出已停止 (GPIO1 = 低电平)")
             return
         period_ms = 1000.0 / freq
-        half_ms = period_ms / 2.0
+        low_ms = max(0.0, period_ms - 2.0)
         self.period_var.set(
-            f"周期: {period_ms:.3f} ms (高 {half_ms:.3f} ms / 低 {half_ms:.3f} ms)"
+            f"周期: {period_ms:.3f} ms (高 2.000 ms / 低 {low_ms:.3f} ms)"
         )
 
     def _on_slider_move(self, val_str: str):
@@ -242,8 +242,8 @@ class ZapGui:
         except ValueError:
             messagebox.showerror("输入错误", "请输入有效的数字频率 (例如 100 或 0.5)。")
             return
-        if freq < 0 or freq > 50000:
-            messagebox.showerror("范围错误", "频率范围应在 0 ~ 50000 Hz 之间。")
+        if freq < 0 or freq > 400:
+            messagebox.showerror("范围错误", "频率范围应在 0 ~ 400 Hz 之间 (高电平固定 2ms)。")
             return
         self.set_freq(freq)
 
@@ -256,7 +256,7 @@ class ZapGui:
         else:
             freq_text = f"{freq:g}"
         self.freq_var.set(freq_text)
-        if 1 <= freq <= 1000:
+        if 1 <= freq <= 400:
             self.slider_var.set(freq)
         self._update_period_label(freq)
         self._send_line(freq_text)

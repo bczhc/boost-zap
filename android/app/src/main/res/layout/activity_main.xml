@@ -79,7 +79,7 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="频率控制 (50% 占空比)"
+                android:text="频率控制 (固定 2ms 高电平脉冲)"
                 android:textSize="15sp"
                 android:textStyle="bold"
                 android:layout_marginBottom="8dp" />
@@ -120,7 +120,7 @@
                 android:id="@+id/freqSeekBar"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:max="1000"
+                android:max="400"
                 android:progress="100"
                 android:layout_marginBottom="8dp" />
 
@@ -141,7 +141,7 @@
                 android:id="@+id/periodText"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="周期: 10.000 ms (高 5.000 ms / 低 5.000 ms)"
+                android:text="周期: 10.000 ms (高 2.000 ms / 低 8.000 ms)"
                 android:textSize="14sp" />
         </LinearLayout>
 

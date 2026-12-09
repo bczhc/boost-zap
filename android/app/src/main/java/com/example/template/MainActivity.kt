@@ -57,7 +57,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupPresets() {
-        val presets = listOf(1, 10, 50, 100, 250, 500, 1000)
+        val presets = listOf(1, 5, 10, 25, 50, 100, 200, 400)
         val marginPx = (4 * resources.displayMetrics.density).roundToInt()
         for (hz in presets) {
             val btn = Button(this).apply {
@@ -118,8 +118,8 @@ class MainActivity : AppCompatActivity() {
     private fun applyInputFrequency() {
         val text = binding.freqInput.text.toString().trim()
         val freq = text.toDoubleOrNull()
-        if (freq == null || freq < 0.0 || freq > 50000.0) {
-            Toast.makeText(this, "请输入 0 ~ 50000 之间的数字", Toast.LENGTH_SHORT).show()
+        if (freq == null || freq < 0.0 || freq > 400.0) {
+            Toast.makeText(this, "请输入 0 ~ 400 之间的数字 (固定 2ms 高电平)", Toast.LENGTH_SHORT).show()
             return
         }
         setFrequency(freq)
@@ -132,7 +132,7 @@ class MainActivity : AppCompatActivity() {
             freq.toString()
         }
         binding.freqInput.setText(freqText)
-        if (freq >= 1.0 && freq <= 1000.0) {
+        if (freq >= 1.0 && freq <= 400.0) {
             binding.freqSeekBar.progress = freq.roundToInt()
         }
         updatePeriodLabel(freq)
@@ -145,9 +145,9 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val periodMs = 1000.0 / freq
-        val halfMs = periodMs / 2.0
+        val lowMs = maxOf(0.0, periodMs - 2.0)
         binding.periodText.text =
-            String.format("周期: %.3f ms (高 %.3f ms / 低 %.3f ms)", periodMs, halfMs, halfMs)
+            String.format("周期: %.3f ms (高 2.000 ms / 低 %.3f ms)", periodMs, lowMs)
     }
 
     private fun appendLog(line: String) {
