@@ -601,8 +601,7 @@
                         android:layout_marginTop="6dp"
                         android:visibility="gone"
                         android:background="#0B0F14"
-                        android:padding="8dp"
-                        android:nestedScrollingEnabled="true">
+                        android:padding="8dp">
 
                         <TextView
                             android:id="@+id/logText"
