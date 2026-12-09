@@ -146,14 +146,40 @@
                                     app:strokeColor="@color/accent_cyan" />
                             </LinearLayout>
 
+                            <LinearLayout
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:orientation="horizontal"
+                                android:gravity="center_vertical"
+                                android:paddingTop="4dp">
+
+                                <com.google.android.material.button.MaterialButton
+                                    android:id="@+id/maxPulseButton"
+                                    style="@style/Widget.Material3.Button.OutlinedButton"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:minHeight="28dp"
+                                    android:minWidth="0dp"
+                                    android:insetTop="0dp"
+                                    android:insetBottom="0dp"
+                                    android:paddingHorizontal="9dp"
+                                    android:paddingVertical="3dp"
+                                    android:maxLines="1"
+                                    android:text="满档脉宽 200μs ⚙"
+                                    android:textColor="@color/accent_amber"
+                                    android:textSize="11sp"
+                                    app:cornerRadius="14dp"
+                                    app:strokeColor="@color/accent_amber" />
+                            </LinearLayout>
+
                             <TextView
                                 android:id="@+id/powerDetailText"
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
-                                android:text="能量约 1% · Gate 充能上限 200 μs"
+                                android:text="能量约 1% · Gate 充能 20 / 200 μs"
                                 android:textColor="@color/text_secondary"
                                 android:textSize="12sp"
-                                android:paddingTop="2dp" />
+                                android:paddingTop="4dp" />
                         </LinearLayout>
 
                         <TextView

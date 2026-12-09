@@ -19,6 +19,7 @@ class WaveformView @JvmOverloads constructor(
 
     private var steps: List<WaveStep> = emptyList()
     private var masterPower: Int = 1
+    private var maxPulseUs: Int = 200
     private var energyLinear: Boolean = true
     private var playheadFraction: Float = -1f
 
@@ -87,9 +88,14 @@ class WaveformView @JvmOverloads constructor(
         invalidate()
     }
 
-    fun setMasterPower(power: Int, isEnergyLinear: Boolean = energyLinear) {
+    fun setMasterPower(
+        power: Int,
+        isEnergyLinear: Boolean = energyLinear,
+        maxUs: Int = maxPulseUs,
+    ) {
         masterPower = power.coerceIn(0, 100)
         energyLinear = isEnergyLinear
+        maxPulseUs = maxUs.coerceIn(20, 2000)
         invalidate()
     }
 
@@ -225,9 +231,9 @@ class WaveformView @JvmOverloads constructor(
         canvas.drawPath(effLinePath, effAmpStrokePaint)
 
         val totalSec = totalMs / 1000f
-        val maxUs = FeelHelper.strengthToGateUs(masterPower.toDouble(), energyLinear)
+        val curUs = FeelHelper.strengthToGateUs(masterPower.toDouble(), maxPulseUs, energyLinear)
         canvas.drawText(
-            String.format("周期 %.2fs  ·  最高 %.0fHz  ·  上限 %d%% (%dμs)", totalSec, maxFreq, masterPower, maxUs),
+            String.format("周期 %.2fs  ·  最高 %.0fHz  ·  %d%% (%d/%dμs)", totalSec, maxFreq, masterPower, curUs, maxPulseUs),
             padL,
             h - 7f * density,
             labelPaint,

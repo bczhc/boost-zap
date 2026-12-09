@@ -3,7 +3,7 @@
 
 use core::fmt::Write as _;
 use core::net::Ipv4Addr;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, Ordering};
 use embassy_executor::Spawner;
 use embassy_futures::select::{Either, select};
 use embassy_net::udp::{PacketMetadata, UdpSocket};
@@ -40,15 +40,16 @@ const WIFI_PASSWORD: &str = "13579000";
 const UDP_PORT: u16 = 4210;
 const BEACON_PORT: u16 = 4211;
 
-/// Hardware MCPWM clock:
-/// 160 MHz / (159 + 1) = 1 MHz (via PCR pwm_div_num = 159)
-/// 1 MHz / (19 + 1) = 50,000 Hz => 20 us per hardware tick!
-/// Intensity 0..=100 maps directly to 0..=100 ticks => 0..=2000 us (hard ceiling 2 ms).
-/// Period up to 65536 ticks => min freq ~0.77 Hz, max freq 400 Hz (125 ticks = 2.5 ms).
-const TIMER_PRESCALER: u8 = 19;
-const TICK_HZ: f32 = 50_000.0;
-const TICK_US: u32 = 20;
-const MAX_HIGH_TICKS: u16 = 100; // 100 * 20 us = 2000 us (2.0 ms hard safety limit)
+/// Hardware MCPWM clock (t_pre = 9 fixed forever -> 160 MHz / 10 = 16 MHz before PCR div):
+/// - High-res band (>= 8 Hz): PCR pwm_div_num = 31 (div 32) -> 500 kHz = 2 us/tick! (min 7.63 Hz)
+///   Gives 100 smooth hardware steps even when MAX_PULSE_US = 200 us!
+/// - Low-freq band (< 8 Hz):  PCR pwm_div_num = 255 (div 256) -> 62.5 kHz = 16 us/tick! (min 0.96 Hz)
+/// Switching bands ONLY happens while timer is stopped (GPIO1 guaranteed LOW).
+const TIMER_PRESCALER: u8 = 9;
+const PCR_DIV_HIRES: u8 = 31; // 2 us/tick (500 kHz)
+const PCR_DIV_LOWFREQ: u8 = 255; // 16 us/tick (62.5 kHz)
+const HARD_MAX_PULSE_US: u16 = 2000; // Hard inductor saturation limit (2.0 ms)
+const MIN_MAX_PULSE_US: u16 = 20;
 const MAX_FREQ_HZ: u16 = 400;
 const MAX_WAVE_STEPS: usize = 32;
 const WAVE_UPDATE_MS: u64 = 5; // 200 Hz silky-smooth envelope & frequency interpolation
@@ -106,6 +107,8 @@ impl SharedState {
 
 /// Global master intensity scale (0..=100%). Defaults to 1% on boot for safety.
 static MASTER_POWER: AtomicU8 = AtomicU8::new(1);
+/// Configurable maximum Gate charging pulse width in microseconds (20..=2000 us). Defaults to 200 us.
+static MAX_PULSE_US: AtomicU16 = AtomicU16::new(200);
 /// True = perceptual energy-linear mapping (pulse_us ∝ sqrt(strength)), False = raw linear pulse_us.
 static ENERGY_LINEAR: AtomicBool = AtomicBool::new(true);
 /// Monotonic generation counter incremented on every mode/waveform switch (never by POWER/CURVE).
@@ -266,30 +269,50 @@ fn parse_wave_steps(spec: &str) -> Result<Vec<WaveStep, MAX_WAVE_STEPS>, ()> {
     Ok(steps)
 }
 
-fn strength_to_ticks(eff_pct: f32, energy_linear: bool) -> u32 {
-    if eff_pct <= 0.0 {
+fn strength_to_pulse_us(eff_pct: f32, max_pulse_us: u16, energy_linear: bool) -> u32 {
+    if eff_pct <= 0.0 || max_pulse_us == 0 {
         return 0;
     }
     let norm = (eff_pct / 100.0).clamp(0.0, 1.0);
     let mapped = if energy_linear { sqrt_f32(norm) } else { norm };
-    ((mapped * (MAX_HIGH_TICKS as f32)) + 0.5) as u32
+    let cap = max_pulse_us.clamp(MIN_MAX_PULSE_US, HARD_MAX_PULSE_US) as f32;
+    (mapped * cap + 0.5) as u32
 }
 
-fn calc_pwm_params(freq_mhz: u32, amp_pct: u8, master_pct: u8, energy_linear: bool) -> (u16, u16) {
+/// Returns (pcr_div, period_reg, high_ticks, actual_pulse_us)
+fn calc_pwm_params(
+    freq_mhz: u32,
+    amp_pct: u8,
+    master_pct: u8,
+    max_pulse_us: u16,
+    energy_linear: bool,
+) -> (u8, u16, u16, u16) {
     let eff_pct = (amp_pct as f32) * (master_pct as f32) / 100.0;
     if freq_mhz == 0 || eff_pct <= 0.0 {
-        return (499, 0); // 10 ms silent idle period, 0 us high
+        return (PCR_DIV_HIRES, 499, 0, 0);
     }
 
-    let freq = (freq_mhz as f32 / 1000.0).clamp(0.8, MAX_FREQ_HZ as f32);
-    let period_ticks = ((TICK_HZ / freq + 0.5) as u32).clamp(125, u16::MAX as u32 + 1);
+    let freq = (freq_mhz as f32 / 1000.0).clamp(1.0, MAX_FREQ_HZ as f32);
+    let (pcr_div, tick_hz, tick_us) = if freq >= 8.0 {
+        (PCR_DIV_HIRES, 500_000.0_f32, 2u32)
+    } else {
+        (PCR_DIV_LOWFREQ, 62_500.0_f32, 16u32)
+    };
+
+    let period_ticks = ((tick_hz / freq + 0.5) as u32).clamp(10, u16::MAX as u32 + 1);
     let period = (period_ticks - 1) as u16;
 
-    // Hard safety limits: <= 2000 us (100 ticks) AND <= 80% duty cycle
-    let raw_ticks = strength_to_ticks(eff_pct, energy_linear);
-    let max_safe_ticks = ((period_ticks * 8) / 10).min(MAX_HIGH_TICKS as u32);
+    let target_us = strength_to_pulse_us(eff_pct, max_pulse_us, energy_linear);
+    let mut raw_ticks = (target_us + tick_us / 2) / tick_us;
+    if target_us > 0 && raw_ticks == 0 {
+        raw_ticks = 1;
+    }
+
+    // Hard safety limits: <= 2000 us AND <= 80% duty cycle
+    let max_safe_ticks = ((period_ticks * 8) / 10).min((HARD_MAX_PULSE_US as u32) / tick_us);
     let high_ticks = raw_ticks.min(max_safe_ticks) as u16;
-    (period, high_ticks)
+    let actual_us = (high_ticks as u32 * tick_us) as u16;
+    (pcr_div, period, high_ticks, actual_us)
 }
 
 async fn stop_pwm_safely(
@@ -311,17 +334,16 @@ async fn stop_pwm_safely(
     }
 }
 
-/// Hardware MCPWM engine: drives GPIO1 with exact hardware pulse widths (0..=2000 us)
+/// Hardware MCPWM engine: drives GPIO1 with exact hardware pulse widths (0..=MAX_PULSE_US)
 /// and runs programmable multi-segment Coyote-style waveforms with zero Wi-Fi jitter.
 #[embassy_executor::task]
 async fn pwm_task(mcpwm_periph: MCPWM0<'static>, gp1: GPIO1<'static>) {
-    // 160 MHz / (159 + 1) = 1 MHz via PCR pwm_div_num=159, MCPWM clk_prescale=0
     let clock_cfg = PeripheralClockConfig::with_prescaler(0);
     let mut mcpwm = McPwm::new(mcpwm_periph, clock_cfg);
     unsafe {
         PCR::regs()
             .pwm_clk_conf()
-            .modify(|_, w| w.pwm_div_num().bits(159));
+            .modify(|_, w| w.pwm_div_num().bits(PCR_DIV_HIRES));
         MCPWM0::regs()
             .clk_cfg()
             .write(|w| w.clk_prescale().bits(0));
@@ -334,6 +356,7 @@ async fn pwm_task(mcpwm_periph: MCPWM0<'static>, gp1: GPIO1<'static>) {
     pwm_pin.set_timestamp(0);
 
     let mut timer_running = false;
+    let mut cur_pcr_div = PCR_DIV_HIRES;
 
     loop {
         let my_gen = WAVE_GEN.load(Ordering::Acquire);
@@ -357,7 +380,6 @@ async fn pwm_task(mcpwm_periph: MCPWM0<'static>, gp1: GPIO1<'static>) {
                 }
             }
             OutputMode::Constant { freq_mhz } => {
-                // Clean stop first on mode switch so slow->fast transitions are instant and glitch-free
                 stop_pwm_safely(&mut mcpwm.timer0, &mut pwm_pin, &mut timer_running).await;
 
                 loop {
@@ -365,21 +387,25 @@ async fn pwm_task(mcpwm_periph: MCPWM0<'static>, gp1: GPIO1<'static>) {
                         break;
                     }
                     let master = MASTER_POWER.load(Ordering::Relaxed);
+                    let max_us = MAX_PULSE_US.load(Ordering::Relaxed);
                     let energy_linear = ENERGY_LINEAR.load(Ordering::Relaxed);
-                    let (period, high_ticks) = calc_pwm_params(freq_mhz, 100, master, energy_linear);
+                    let (pcr_div, period, high_ticks, actual_us) =
+                        calc_pwm_params(freq_mhz, 100, master, max_us, energy_linear);
                     apply_pwm(
                         &mut mcpwm.timer0,
                         &mut pwm_pin,
                         &clock_cfg,
+                        pcr_div,
                         period,
                         high_ticks,
                         &mut timer_running,
+                        &mut cur_pcr_div,
                     )
                     .await;
                     {
                         let mut st = STATE.lock().await;
                         st.cur_freq_mhz = if high_ticks > 0 { freq_mhz } else { 0 };
-                        st.cur_pulse_us = high_ticks * (TICK_US as u16);
+                        st.cur_pulse_us = actual_us;
                         st.cur_step = 0;
                         st.total_steps = 0;
                     }
@@ -390,7 +416,6 @@ async fn pwm_task(mcpwm_periph: MCPWM0<'static>, gp1: GPIO1<'static>) {
                 }
             }
             OutputMode::Waveform { steps, looping } => {
-                // Clean stop before starting a newly selected waveform
                 stop_pwm_safely(&mut mcpwm.timer0, &mut pwm_pin, &mut timer_running).await;
 
                 let total_steps = steps.len() as u8;
@@ -438,23 +463,27 @@ async fn pwm_task(mcpwm_periph: MCPWM0<'static>, gp1: GPIO1<'static>) {
                     let amp = (a0 + (a1 - a0) * frac + 0.5) as u8;
 
                     let master = MASTER_POWER.load(Ordering::Relaxed);
+                    let max_us = MAX_PULSE_US.load(Ordering::Relaxed);
                     let energy_linear = ENERGY_LINEAR.load(Ordering::Relaxed);
-                    let (period, high_ticks) = calc_pwm_params(freq_mhz, amp, master, energy_linear);
+                    let (pcr_div, period, high_ticks, actual_us) =
+                        calc_pwm_params(freq_mhz, amp, master, max_us, energy_linear);
 
                     apply_pwm(
                         &mut mcpwm.timer0,
                         &mut pwm_pin,
                         &clock_cfg,
+                        pcr_div,
                         period,
                         high_ticks,
                         &mut timer_running,
+                        &mut cur_pcr_div,
                     )
                     .await;
 
                     {
                         let mut st = STATE.lock().await;
                         st.cur_freq_mhz = if high_ticks > 0 { freq_mhz } else { 0 };
-                        st.cur_pulse_us = high_ticks * (TICK_US as u16);
+                        st.cur_pulse_us = actual_us;
                         st.cur_step = (step_idx + 1) as u8;
                         st.total_steps = total_steps;
                     }
@@ -471,7 +500,6 @@ async fn pwm_task(mcpwm_periph: MCPWM0<'static>, gp1: GPIO1<'static>) {
                         if WAVE_GEN.load(Ordering::Acquire) != my_gen {
                             break 'wave;
                         }
-                        // Otherwise only MASTER_POWER changed -> continue loop immediately with new power!
                     }
                 }
             }
@@ -483,18 +511,32 @@ async fn apply_pwm(
     timer0: &mut esp_hal::mcpwm::timer::Timer<0, MCPWM0<'static>>,
     pwm_pin: &mut esp_hal::mcpwm::operator::PwmPin<'static, MCPWM0<'static>, 0, true>,
     clock_cfg: &PeripheralClockConfig,
+    pcr_div: u8,
     period: u16,
     high_ticks: u16,
     timer_running: &mut bool,
+    cur_pcr_div: &mut u8,
 ) {
     if high_ticks == 0 {
-        // Safe silence: never call set_counter(0); let any in-progress <=2ms pulse finish, then stop.
         stop_pwm_safely(timer0, pwm_pin, timer_running).await;
         return;
     }
 
+    // If switching between high-res (2us) and low-freq (16us) clock bands, stop cleanly first
+    // so PCR clock divider is never modified mid-pulse.
+    if *timer_running && *cur_pcr_div != pcr_div {
+        stop_pwm_safely(timer0, pwm_pin, timer_running).await;
+    }
+
     if !*timer_running {
-        // Starting cleanly from stopped (GPIO1 guaranteed LOW)
+        if *cur_pcr_div != pcr_div {
+            unsafe {
+                PCR::regs()
+                    .pwm_clk_conf()
+                    .modify(|_, w| w.pwm_div_num().bits(pcr_div));
+            }
+            *cur_pcr_div = pcr_div;
+        }
         pwm_pin.set_actions(ACTIVE_ACTIONS);
         pwm_pin.set_timestamp(high_ticks);
         let timer_cfg = clock_cfg
@@ -506,7 +548,7 @@ async fn apply_pwm(
         return;
     }
 
-    // Already running: seamless shadow update on TEZ (zero phase resets, zero pulse stretching!)
+    // Already running in same clock band: seamless shadow update on TEZ
     pwm_pin.set_timestamp(high_ticks);
     unsafe {
         MCPWM0::regs().timer(0).cfg0().write(|w| {
@@ -665,6 +707,7 @@ async fn handle_command(line: &str, allow_dbg: bool, out: &mut String<160>) {
 
     if cmd.eq_ignore_ascii_case("STATUS") {
         let master = MASTER_POWER.load(Ordering::Relaxed);
+        let max_us = MAX_PULSE_US.load(Ordering::Relaxed);
         let curve = if ENERGY_LINEAR.load(Ordering::Relaxed) {
             "ENERGY"
         } else {
@@ -678,9 +721,10 @@ async fn handle_command(line: &str, allow_dbg: bool, out: &mut String<160>) {
         };
         let _ = core::write!(
             out,
-            "STATUS mode={} power={}% curve={} freq={}.{:01}Hz pulse={}us step={}/{}\r\n",
+            "STATUS mode={} power={}% max={}us curve={} freq={}.{:01}Hz pulse={}us step={}/{}\r\n",
             mode_str,
             master,
+            max_us,
             curve,
             st.cur_freq_mhz / 1000,
             (st.cur_freq_mhz % 1000) / 100,
@@ -688,6 +732,26 @@ async fn handle_command(line: &str, allow_dbg: bool, out: &mut String<160>) {
             st.cur_step,
             st.total_steps
         );
+        return;
+    }
+
+    // MAXPULSE <20..2000> or MAX <20..2000>
+    if let Some(rest) = strip_prefix_ci(cmd, "MAXPULSE ").or_else(|| strip_prefix_ci(cmd, "MAX ")) {
+        match rest.trim().parse::<u16>() {
+            Ok(us) if (MIN_MAX_PULSE_US..=HARD_MAX_PULSE_US).contains(&us) => {
+                MAX_PULSE_US.store(us, Ordering::Relaxed);
+                CONFIG_CHANGED.signal(());
+                let _ = core::write!(out, "OK MAXPULSE {}us\r\n", us);
+            }
+            _ => {
+                let _ = core::write!(
+                    out,
+                    "ERR maxpulse {}..{}us\r\n",
+                    MIN_MAX_PULSE_US,
+                    HARD_MAX_PULSE_US
+                );
+            }
+        }
         return;
     }
 
@@ -714,9 +778,10 @@ async fn handle_command(line: &str, allow_dbg: bool, out: &mut String<160>) {
             Ok(p) if p <= 100 => {
                 MASTER_POWER.store(p, Ordering::Relaxed);
                 CONFIG_CHANGED.signal(());
+                let max_us = MAX_PULSE_US.load(Ordering::Relaxed);
                 let energy_linear = ENERGY_LINEAR.load(Ordering::Relaxed);
-                let max_us = strength_to_ticks(p as f32, energy_linear) * TICK_US;
-                let _ = core::write!(out, "OK POWER {}% (max {}us)\r\n", p, max_us);
+                let eff_us = strength_to_pulse_us(p as f32, max_us, energy_linear);
+                let _ = core::write!(out, "OK POWER {}% ({}us / max {}us)\r\n", p, eff_us, max_us);
             }
             _ => {
                 let _ = out.push_str("ERR power 0..100\r\n");
@@ -808,15 +873,17 @@ async fn handle_command(line: &str, allow_dbg: bool, out: &mut String<160>) {
                 WAVE_GEN.fetch_add(1, Ordering::AcqRel);
                 CONFIG_CHANGED.signal(());
                 let master = MASTER_POWER.load(Ordering::Relaxed);
+                let max_us = MAX_PULSE_US.load(Ordering::Relaxed);
                 let energy_linear = ENERGY_LINEAR.load(Ordering::Relaxed);
-                let (_, high_ticks) = calc_pwm_params(freq_mhz, 100, master, energy_linear);
+                let (_, _, _, actual_us) =
+                    calc_pwm_params(freq_mhz, 100, master, max_us, energy_linear);
                 let _ = core::write!(
                     out,
                     "OK {}.{:01}Hz (power={}% pulse={}us)\r\n",
                     freq_mhz / 1000,
                     (freq_mhz % 1000) / 100,
                     master,
-                    high_ticks * (TICK_US as u16)
+                    actual_us
                 );
             }
         }

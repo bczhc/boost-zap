@@ -49,9 +49,11 @@ class MainActivity : AppCompatActivity() {
     private var deviceIp: String? = null
 
     private var masterPower: Int = 1
+    private var maxPulseUs: Int = 200
     private var energyLinear: Boolean = true
     private var lastPowerSendMs: Long = 0L
     private var manualFreqHz: Int = 60
+    private var syncedConfigIp: String? = null
 
     private val builtInPresets = BuiltInWaveforms.list()
     private val customPresets = mutableListOf<WaveformPreset>()
@@ -106,6 +108,7 @@ class MainActivity : AppCompatActivity() {
             insets
         }
 
+        maxPulseUs = WaveformStore.loadMaxPulseUs(this)
         customPresets.addAll(WaveformStore.loadCustom(this))
         loadPresetIntoEditor(builtInPresets.first(), autoPlay = false)
 
@@ -164,6 +167,8 @@ class MainActivity : AppCompatActivity() {
             updatePowerUi(masterPower)
             sendCommand(if (energyLinear) "CURVE ENERGY" else "CURVE LINEAR")
         }
+
+        binding.maxPulseButton.setOnClickListener { showMaxPulseDialog() }
 
         // Master Power Slider
         binding.powerSlider.addOnChangeListener { _, value, fromUser ->
@@ -315,22 +320,121 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updatePowerUi(power: Int) {
-        val maxUs = FeelHelper.strengthToGateUs(power.toDouble(), energyLinear)
+        val curUs = FeelHelper.strengthToGateUs(power.toDouble(), maxPulseUs, energyLinear)
         val relEnergyPct = if (energyLinear) power else ((power * power) / 100.0).roundToInt()
         binding.powerBigText.text = "$power%"
-        binding.powerDetailText.text = "能量约 $relEnergyPct% · Gate 充能上限 $maxUs μs"
-        binding.waveformView.setMasterPower(power, energyLinear)
+        binding.maxPulseButton.text = "满档脉宽 ${maxPulseUs}μs ⚙"
+        binding.powerDetailText.text = "能量约 $relEnergyPct% · Gate 充能 $curUs / $maxPulseUs μs"
+        binding.waveformView.setMasterPower(power, energyLinear, maxPulseUs)
         updateManualFreqUi(manualFreqHz)
     }
 
     private fun updateManualFreqUi(hz: Int) {
         binding.manualFreqBigText.text = "$hz Hz"
         val periodMs = 1000.0 / hz.coerceAtLeast(1)
-        val chargeUs = FeelHelper.strengthToGateUs(masterPower.toDouble(), energyLinear)
+        val chargeUs = FeelHelper.strengthToGateUs(masterPower.toDouble(), maxPulseUs, energyLinear)
             .coerceAtMost((periodMs * 800.0).roundToInt())
         val feel = FeelHelper.describeFreq(hz)
         binding.manualFeelText.text =
             String.format("%s · 周期 %.1fms · 充能 %dμs", feel, periodMs, chargeUs)
+    }
+
+    private fun showMaxPulseDialog() {
+        val scroll = ScrollView(this)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(14), dp(20), dp(8))
+        }
+        scroll.addView(box)
+
+        var selectedUs = maxPulseUs
+
+        val descTv = TextView(this).apply {
+            text = "设置 100% 总强度对应的最大 Gate 充能脉宽（硬件安全上限 2000 μs）。\n若 200 μs 已足够强，设为 200 μs 可让 0~100% 滑条全程细腻调节（8~400Hz 精度 2 μs）。"
+            setTextColor(Color.parseColor("#9CA3AF"))
+            textSize = 12.5f
+            setPadding(0, 0, 0, dp(10))
+        }
+        val valTv = TextView(this).apply {
+            text = "当前满档上限: $selectedUs μs"
+            setTextColor(Color.parseColor("#F59E0B"))
+            textSize = 17f
+            paint.isFakeBoldText = true
+            setPadding(0, 0, 0, dp(6))
+        }
+        val slider = Slider(this).apply {
+            valueFrom = 20f
+            valueTo = 2000f
+            stepSize = 10f
+            value = ((selectedUs / 10) * 10).coerceIn(20, 2000).toFloat()
+        }
+        val customEt = EditText(this).apply {
+            hint = "或精确输入 20 ~ 2000 (μs)"
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            setText(selectedUs.toString())
+        }
+
+        slider.addOnChangeListener { _, v, fromUser ->
+            if (fromUser) {
+                selectedUs = v.roundToInt()
+                valTv.text = "当前满档上限: $selectedUs μs"
+                customEt.setText(selectedUs.toString())
+            }
+        }
+
+        val quickRow1 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(6), 0, dp(6))
+        }
+        val quickRow2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, dp(8))
+        }
+        val quickVals = listOf(100, 150, 200, 300, 500, 1000, 2000)
+        for ((idx, qv) in quickVals.withIndex()) {
+            val qBtn = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+                text = "${qv}μs"
+                textSize = 11.5f
+                minWidth = 0
+                minimumWidth = 0
+                minHeight = dp(32)
+                minimumHeight = dp(32)
+                insetTop = 0
+                insetBottom = 0
+                setPadding(dp(8), dp(2), dp(8), dp(2))
+                cornerRadius = dp(10)
+                val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                lp.setMargins(dp(2), 0, dp(2), 0)
+                layoutParams = lp
+                setOnClickListener {
+                    selectedUs = qv
+                    valTv.text = "当前满档上限: $selectedUs μs"
+                    slider.value = qv.toFloat()
+                    customEt.setText(qv.toString())
+                }
+            }
+            if (idx < 4) quickRow1.addView(qBtn) else quickRow2.addView(qBtn)
+        }
+
+        box.addView(descTv)
+        box.addView(valTv)
+        box.addView(slider)
+        box.addView(quickRow1)
+        box.addView(quickRow2)
+        box.addView(customEt)
+
+        AlertDialog.Builder(this)
+            .setTitle("满档 Gate 脉宽上限设置")
+            .setView(scroll)
+            .setPositiveButton("应用并保存") { _, _ ->
+                val finalUs = (customEt.text.toString().trim().toIntOrNull() ?: selectedUs).coerceIn(20, 2000)
+                maxPulseUs = finalUs
+                WaveformStore.saveMaxPulseUs(this, finalUs)
+                updatePowerUi(masterPower)
+                sendCommand("MAXPULSE $finalUs")
+            }
+            .setNegativeButton("取消", null)
+            .show()
     }
 
     private fun stopAll() {
@@ -722,13 +826,13 @@ class MainActivity : AppCompatActivity() {
             durMs = it
         }
         addSliderRow("起始强度", 0f, 100f, 1f, a0.toFloat(), {
-            val us = FeelHelper.strengthToGateUs((it * masterPower) / 100.0, energyLinear)
+            val us = FeelHelper.strengthToGateUs((it * masterPower) / 100.0, maxPulseUs, energyLinear)
             "$it% (Gate $us μs)"
         }) {
             a0 = it
         }
         addSliderRow("结束强度", 0f, 100f, 1f, a1.toFloat(), {
-            val us = FeelHelper.strengthToGateUs((it * masterPower) / 100.0, energyLinear)
+            val us = FeelHelper.strengthToGateUs((it * masterPower) / 100.0, maxPulseUs, energyLinear)
             "$it% (Gate $us μs)"
         }) {
             a1 = it
@@ -903,6 +1007,7 @@ class MainActivity : AppCompatActivity() {
                                 if (deviceIp != ip) {
                                     deviceIp = ip
                                     appendLog("[发现] $ip ($msg)")
+                                    syncConfigToDeviceIfNeeded(ip)
                                 }
                                 setConnectionPill("● 已连接 $ip (点此管理)", "#10B981")
                             }
@@ -980,6 +1085,7 @@ class MainActivity : AppCompatActivity() {
                                 found = true
                                 setConnectionPill("● 已连接 $ip (点此管理)", "#10B981")
                                 appendLog("[发现] $ip -> $msg")
+                                syncConfigToDeviceIfNeeded(ip)
                                 break
                             }
                         } catch (_: SocketTimeoutException) {
@@ -998,6 +1104,14 @@ class MainActivity : AppCompatActivity() {
                 scanning.set(false)
             }
         }
+    }
+
+    private fun syncConfigToDeviceIfNeeded(ip: String) {
+        if (syncedConfigIp == ip) return
+        syncedConfigIp = ip
+        sendCommand("MAXPULSE $maxPulseUs")
+        sendCommand("POWER $masterPower", logCommand = false)
+        sendCommand(if (energyLinear) "CURVE ENERGY" else "CURVE LINEAR", logCommand = false)
     }
 
     private fun sendCommand(cmd: String, logCommand: Boolean = true) {
