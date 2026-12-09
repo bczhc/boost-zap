@@ -17,7 +17,7 @@ use esp_hal::clock::CpuClock;
 use esp_hal::mcpwm::operator::PwmPinConfig;
 use esp_hal::mcpwm::timer::PwmWorkingMode;
 use esp_hal::mcpwm::{McPwm, PeripheralClockConfig};
-use esp_hal::peripherals::{GPIO1, MCPWM0};
+use esp_hal::peripherals::{GPIO1, MCPWM0, PCR};
 use esp_hal::rng::Rng;
 use esp_hal::timer::timg::TimerGroup;
 use esp_hal::usb::usb_serial_jtag::UsbSerialJtag;
@@ -61,6 +61,15 @@ async fn pwm_task(mcpwm_periph: MCPWM0<'static>, gp1: GPIO1<'static>) {
     // 160 MHz / (159 + 1) = 1 MHz peripheral clock (1 us base tick)
     let clock_cfg = PeripheralClockConfig::with_prescaler(159);
     let mut mcpwm = McPwm::new(mcpwm_periph, clock_cfg);
+    // Ensure PCR divider is 1 (pwm_div_num=0) and MCPWM clk_prescale=159 after clock gate is enabled
+    unsafe {
+        PCR::regs()
+            .pwm_clk_conf()
+            .modify(|_, w| w.pwm_div_num().bits(0));
+        MCPWM0::regs()
+            .clk_cfg()
+            .write(|w| w.clk_prescale().bits(159));
+    }
     mcpwm.operator0.set_timer(&mcpwm.timer0);
     let mut pwm_pin = mcpwm
         .operator0
@@ -87,6 +96,9 @@ async fn pwm_task(mcpwm_periph: MCPWM0<'static>, gp1: GPIO1<'static>) {
                 .clamp((high_ticks as u32) + 2, u16::MAX as u32 + 1);
             let period = (period_ticks - 1) as u16;
 
+            pwm_pin.set_timestamp(0);
+            Timer::after_millis(3).await;
+            mcpwm.timer0.stop();
             pwm_pin.set_timestamp(high_ticks);
             let timer_cfg = clock_cfg.timer_clock_with_prescaler(
                 period,
@@ -177,6 +189,26 @@ async fn usb_serial_task(mut usb_serial: UsbSerialJtag<'static, esp_hal::Async>)
                                             oct[3]
                                         );
                                     }
+                                } else if line.trim().eq_ignore_ascii_case("DBG") {
+                                    resp.clear();
+                                    let pcr = PCR::regs().pwm_clk_conf().read();
+                                    let clk = MCPWM0::regs().clk_cfg().read().clk_prescale().bits();
+                                    let cfg0 = MCPWM0::regs().timer(0).cfg0().read();
+                                    let t0 = MCPWM0::regs().timer(0).status().read().value().bits();
+                                    Timer::after_millis(100).await;
+                                    let t1 = MCPWM0::regs().timer(0).status().read().value().bits();
+                                    let _ = core::write!(
+                                        resp,
+                                        "DBG sel={} div={} en={} clk_pre={} t_pre={} per={} t0={} t1={}\r\n",
+                                        pcr.pwm_clkm_sel().bits(),
+                                        pcr.pwm_div_num().bits(),
+                                        pcr.pwm_clkm_en().bit_is_set(),
+                                        clk,
+                                        cfg0.prescale().bits(),
+                                        cfg0.period().bits(),
+                                        t0,
+                                        t1
+                                    );
                                 } else {
                                     handle_command(line, &mut resp);
                                 }
