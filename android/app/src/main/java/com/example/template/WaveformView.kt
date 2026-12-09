@@ -1,0 +1,199 @@
+package com.example.template
+
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.DashPathEffect
+import android.graphics.Paint
+import android.graphics.Path
+import android.util.AttributeSet
+import android.view.View
+
+class WaveformView @JvmOverloads constructor(
+    context: Context,
+    attrs: AttributeSet? = null,
+    defStyleAttr: Int = 0,
+) : View(context, attrs, defStyleAttr) {
+
+    private var steps: List<WaveStep> = emptyList()
+    private var masterPower: Int = 50
+    private var playheadFraction: Float = -1f // < 0 means hidden
+
+    private val bgPaint = Paint().apply {
+        color = Color.parseColor("#161B22")
+        style = Paint.Style.FILL
+    }
+
+    private val gridPaint = Paint().apply {
+        color = Color.parseColor("#30363D")
+        strokeWidth = 2f
+        style = Paint.Style.STROKE
+    }
+
+    private val segDividerPaint = Paint().apply {
+        color = Color.parseColor("#44586E")
+        strokeWidth = 2f
+        style = Paint.Style.STROKE
+        pathEffect = DashPathEffect(floatArrayOf(8f, 8f), 0f)
+    }
+
+    private val rawAmpFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#2438BDF8")
+        style = Paint.Style.FILL
+    }
+
+    private val effAmpFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#5506B6D4")
+        style = Paint.Style.FILL
+    }
+
+    private val effAmpStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#22D3EE")
+        strokeWidth = 5f
+        style = Paint.Style.STROKE
+    }
+
+    private val freqStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#F59E0B")
+        strokeWidth = 3.5f
+        style = Paint.Style.STROKE
+        pathEffect = DashPathEffect(floatArrayOf(12f, 8f), 0f)
+    }
+
+    private val playheadPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#F43F5E")
+        strokeWidth = 5f
+        style = Paint.Style.STROKE
+    }
+
+    private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#8B949E")
+        textSize = 28f
+    }
+
+    fun setWaveform(newSteps: List<WaveStep>, power: Int) {
+        steps = newSteps.map { it.copyStep() }
+        masterPower = power.coerceIn(0, 100)
+        invalidate()
+    }
+
+    fun setMasterPower(power: Int) {
+        masterPower = power.coerceIn(0, 100)
+        invalidate()
+    }
+
+    fun setPlayhead(fraction: Float) {
+        playheadFraction = fraction
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+
+        val padL = 16f
+        val padR = 16f
+        val padT = 36f
+        val padB = 34f
+        val plotW = (w - padL - padR).coerceAtLeast(1f)
+        val plotH = (h - padT - padB).coerceAtLeast(1f)
+        val bottomY = padT + plotH
+
+        canvas.drawRoundRect(0f, 0f, w, h, 18f, 18f, bgPaint)
+
+        // Horizontal grid lines (0%, 50%, 100%)
+        for (pct in listOf(0f, 0.5f, 1f)) {
+            val y = bottomY - plotH * pct
+            canvas.drawLine(padL, y, padL + plotW, y, gridPaint)
+        }
+
+        // Legend
+        canvas.drawText("青:强度(脉宽)  橙虚:频率(Hz)", padL + 4f, 26f, labelPaint)
+
+        if (steps.isEmpty()) {
+            canvas.drawText("暂无波形段，请点击添加", padL + 24f, padT + plotH * 0.5f, labelPaint)
+            return
+        }
+
+        val totalMs = steps.sumOf { it.durationMs }.coerceAtLeast(1).toFloat()
+        val maxFreq = steps.maxOf { maxOf(it.freqStartHz, it.freqEndHz) }.coerceAtLeast(100).toFloat()
+
+        val rawFillPath = Path()
+        val effFillPath = Path()
+        val effLinePath = Path()
+        val freqLinePath = Path()
+
+        var curMs = 0f
+        var started = false
+
+        for ((idx, s) in steps.withIndex()) {
+            val x0 = padL + (curMs / totalMs) * plotW
+            val x1 = padL + ((curMs + s.durationMs) / totalMs) * plotW
+
+            if (idx > 0) {
+                canvas.drawLine(x0, padT, x0, bottomY, segDividerPaint)
+            }
+
+            val rawY0 = bottomY - (s.ampStart / 100f) * plotH
+            val rawY1 = bottomY - (s.ampEnd / 100f) * plotH
+
+            val effA0 = (s.ampStart * masterPower) / 10000f
+            val effA1 = (s.ampEnd * masterPower) / 10000f
+            val effY0 = bottomY - effA0 * plotH
+            val effY1 = bottomY - effA1 * plotH
+
+            val freqY0 = bottomY - (s.freqStartHz / maxFreq) * plotH
+            val freqY1 = bottomY - (s.freqEndHz / maxFreq) * plotH
+
+            if (!started) {
+                rawFillPath.moveTo(x0, bottomY)
+                rawFillPath.lineTo(x0, rawY0)
+                effFillPath.moveTo(x0, bottomY)
+                effFillPath.lineTo(x0, effY0)
+                effLinePath.moveTo(x0, effY0)
+                freqLinePath.moveTo(x0, freqY0)
+                started = true
+            } else {
+                rawFillPath.lineTo(x0, rawY0)
+                effFillPath.lineTo(x0, effY0)
+                effLinePath.lineTo(x0, effY0)
+                freqLinePath.lineTo(x0, freqY0)
+            }
+
+            rawFillPath.lineTo(x1, rawY1)
+            effFillPath.lineTo(x1, effY1)
+            effLinePath.lineTo(x1, effY1)
+            freqLinePath.lineTo(x1, freqY1)
+
+            curMs += s.durationMs
+        }
+
+        val endX = padL + plotW
+        rawFillPath.lineTo(endX, bottomY)
+        rawFillPath.close()
+        effFillPath.lineTo(endX, bottomY)
+        effFillPath.close()
+
+        canvas.drawPath(rawFillPath, rawAmpFillPaint)
+        canvas.drawPath(effFillPath, effAmpFillPaint)
+        canvas.drawPath(freqLinePath, freqStrokePaint)
+        canvas.drawPath(effLinePath, effAmpStrokePaint)
+
+        // Bottom time axis label
+        val totalSec = totalMs / 1000f
+        canvas.drawText(
+            String.format("总时长 %.2fs | 峰值频率 %.0fHz | 总强度 %d%%", totalSec, maxFreq, masterPower),
+            padL + 4f,
+            h - 8f,
+            labelPaint,
+        )
+
+        // Playhead
+        if (playheadFraction in 0f..1f) {
+            val px = padL + playheadFraction * plotW
+            canvas.drawLine(px, padT, px, bottomY, playheadPaint)
+        }
+    }
+}

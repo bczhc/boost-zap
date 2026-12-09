@@ -3,7 +3,7 @@
 
 use core::fmt::Write as _;
 use core::net::Ipv4Addr;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use embassy_executor::Spawner;
 use embassy_futures::select::{Either, select};
 use embassy_net::udp::{PacketMetadata, UdpSocket};
@@ -11,11 +11,11 @@ use embassy_net::{IpEndpoint, Runner, StackResources};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
 use embassy_sync::signal::Signal;
-use embassy_time::{Duration, Timer};
+use embassy_time::{Duration, Instant, Timer};
 use embedded_io_async::{Read as _, Write as _};
 use esp_hal::clock::CpuClock;
 use esp_hal::mcpwm::operator::PwmPinConfig;
-use esp_hal::mcpwm::timer::{CounterDirection, PwmWorkingMode};
+use esp_hal::mcpwm::timer::{CounterDirection, PeriodUpdatingMethod, PwmWorkingMode};
 use esp_hal::mcpwm::{McPwm, PeripheralClockConfig};
 use esp_hal::peripherals::{GPIO1, MCPWM0, PCR};
 use esp_hal::rng::Rng;
@@ -25,7 +25,7 @@ use esp_radio::wifi::{
     AuthenticationMethodConfig, Config as WifiConfig, Interface, WifiController,
     sta::StationConfig,
 };
-use heapless::String;
+use heapless::{String, Vec};
 use static_cell::StaticCell;
 
 #[panic_handler]
@@ -39,11 +39,64 @@ const WIFI_SSID: &str = "bczhc2";
 const WIFI_PASSWORD: &str = "13579000";
 const UDP_PORT: u16 = 4210;
 const BEACON_PORT: u16 = 4211;
-const PULSE_HIGH_US: u32 = 2000;
-const MAX_FREQ_HZ: f32 = 400.0;
 
-/// Frequency in millihertz (mHz). 0 means output OFF (low).
-static TARGET_FREQ_MHZ: AtomicU32 = AtomicU32::new(0);
+/// Hardware MCPWM clock:
+/// 160 MHz / (159 + 1) = 1 MHz (via PCR pwm_div_num = 159)
+/// 1 MHz / (19 + 1) = 50,000 Hz => 20 us per hardware tick!
+/// Intensity 0..=100 maps directly to 0..=100 ticks => 0..=2000 us (hard ceiling 2 ms).
+/// Period up to 65536 ticks => min freq ~0.77 Hz, max freq 400 Hz (125 ticks = 2.5 ms).
+const TIMER_PRESCALER: u8 = 19;
+const TICK_HZ: f32 = 50_000.0;
+const TICK_US: u32 = 20;
+const MAX_HIGH_TICKS: u16 = 100; // 100 * 20 us = 2000 us (2.0 ms hard safety limit)
+const MAX_FREQ_HZ: u16 = 400;
+const MAX_WAVE_STEPS: usize = 32;
+const WAVE_UPDATE_MS: u64 = 25; // 40 Hz smooth envelope interpolation
+
+#[derive(Clone, Copy, Debug)]
+struct WaveStep {
+    duration_ms: u16,
+    freq_start_hz: u16,
+    freq_end_hz: u16,
+    amp_start: u8, // 0..=100
+    amp_end: u8,   // 0..=100
+}
+
+#[derive(Clone, Debug)]
+enum OutputMode {
+    Off,
+    Constant {
+        freq_mhz: u32, // 1000 = 1.000 Hz
+    },
+    Waveform {
+        steps: Vec<WaveStep, MAX_WAVE_STEPS>,
+        looping: bool,
+    },
+}
+
+struct SharedState {
+    mode: OutputMode,
+    cur_freq_mhz: u32,
+    cur_pulse_us: u16,
+    cur_step: u8,
+    total_steps: u8,
+}
+
+impl SharedState {
+    const fn new() -> Self {
+        Self {
+            mode: OutputMode::Off,
+            cur_freq_mhz: 0,
+            cur_pulse_us: 0,
+            cur_step: 0,
+            total_steps: 0,
+        }
+    }
+}
+
+/// Global master intensity scale (0..=100%). Defaults to 50% (max 1000 us) on boot for safety.
+static MASTER_POWER: AtomicU8 = AtomicU8::new(50);
+static STATE: Mutex<CriticalSectionRawMutex, SharedState> = Mutex::new(SharedState::new());
 static CONFIG_CHANGED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static WIFI_STATUS: Mutex<CriticalSectionRawMutex, String<96>> = Mutex::new(String::new());
 static IP_PACKED: AtomicU32 = AtomicU32::new(0);
@@ -54,8 +107,102 @@ async fn set_wifi_status(msg: &str) {
     let _ = s.push_str(msg);
 }
 
-/// Hardware MCPWM task: generates an exact 2 ms high pulse at the requested frequency
-/// without any CPU/Wi-Fi interrupt jitter.
+fn build_preset(id: u8) -> Option<Vec<WaveStep, MAX_WAVE_STEPS>> {
+    let mut steps = Vec::new();
+    match id {
+        // 1: Breathing (呼吸)
+        1 => {
+            let _ = steps.push(WaveStep { duration_ms: 1500, freq_start_hz: 60, freq_end_hz: 60, amp_start: 0, amp_end: 100 });
+            let _ = steps.push(WaveStep { duration_ms: 1500, freq_start_hz: 60, freq_end_hz: 60, amp_start: 100, amp_end: 0 });
+            let _ = steps.push(WaveStep { duration_ms: 500, freq_start_hz: 60, freq_end_hz: 60, amp_start: 0, amp_end: 0 });
+        }
+        // 2: Tide / Wave (潮汐)
+        2 => {
+            let _ = steps.push(WaveStep { duration_ms: 2000, freq_start_hz: 20, freq_end_hz: 120, amp_start: 20, amp_end: 100 });
+            let _ = steps.push(WaveStep { duration_ms: 2000, freq_start_hz: 120, freq_end_hz: 20, amp_start: 100, amp_end: 20 });
+        }
+        // 3: Heartbeat (心跳)
+        3 => {
+            let _ = steps.push(WaveStep { duration_ms: 120, freq_start_hz: 40, freq_end_hz: 40, amp_start: 85, amp_end: 85 });
+            let _ = steps.push(WaveStep { duration_ms: 120, freq_start_hz: 40, freq_end_hz: 40, amp_start: 0, amp_end: 0 });
+            let _ = steps.push(WaveStep { duration_ms: 160, freq_start_hz: 40, freq_end_hz: 40, amp_start: 100, amp_end: 100 });
+            let _ = steps.push(WaveStep { duration_ms: 600, freq_start_hz: 40, freq_end_hz: 40, amp_start: 0, amp_end: 0 });
+        }
+        // 4: Step Tapping (阶梯敲击)
+        4 => {
+            let _ = steps.push(WaveStep { duration_ms: 1000, freq_start_hz: 4, freq_end_hz: 4, amp_start: 90, amp_end: 90 });
+            let _ = steps.push(WaveStep { duration_ms: 1000, freq_start_hz: 12, freq_end_hz: 12, amp_start: 90, amp_end: 90 });
+            let _ = steps.push(WaveStep { duration_ms: 1000, freq_start_hz: 30, freq_end_hz: 30, amp_start: 95, amp_end: 95 });
+            let _ = steps.push(WaveStep { duration_ms: 400, freq_start_hz: 10, freq_end_hz: 10, amp_start: 0, amp_end: 0 });
+        }
+        // 5: Sawtooth Surge (锯齿冲击)
+        5 => {
+            let _ = steps.push(WaveStep { duration_ms: 1200, freq_start_hz: 30, freq_end_hz: 200, amp_start: 15, amp_end: 100 });
+            let _ = steps.push(WaveStep { duration_ms: 300, freq_start_hz: 30, freq_end_hz: 30, amp_start: 0, amp_end: 0 });
+        }
+        // 6: Massage (渐进按摩)
+        6 => {
+            let _ = steps.push(WaveStep { duration_ms: 1500, freq_start_hz: 15, freq_end_hz: 80, amp_start: 30, amp_end: 85 });
+            let _ = steps.push(WaveStep { duration_ms: 800, freq_start_hz: 80, freq_end_hz: 80, amp_start: 85, amp_end: 85 });
+            let _ = steps.push(WaveStep { duration_ms: 1500, freq_start_hz: 80, freq_end_hz: 15, amp_start: 85, amp_end: 30 });
+            let _ = steps.push(WaveStep { duration_ms: 400, freq_start_hz: 15, freq_end_hz: 15, amp_start: 0, amp_end: 0 });
+        }
+        _ => return None,
+    }
+    Some(steps)
+}
+
+fn parse_wave_steps(spec: &str) -> Result<Vec<WaveStep, MAX_WAVE_STEPS>, ()> {
+    let mut steps = Vec::new();
+    for seg in spec.split(';') {
+        let seg = seg.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        let mut parts = seg.split(',');
+        let dur: u16 = parts.next().ok_or(())?.trim().parse().map_err(|_| ())?;
+        let f0: u16 = parts.next().ok_or(())?.trim().parse().map_err(|_| ())?;
+        let f1: u16 = parts.next().ok_or(())?.trim().parse().map_err(|_| ())?;
+        let a0: u8 = parts.next().ok_or(())?.trim().parse().map_err(|_| ())?;
+        let a1: u8 = parts.next().ok_or(())?.trim().parse().map_err(|_| ())?;
+        if parts.next().is_some() {
+            return Err(());
+        }
+        let step = WaveStep {
+            duration_ms: dur.clamp(25, 60_000),
+            freq_start_hz: f0.clamp(1, MAX_FREQ_HZ),
+            freq_end_hz: f1.clamp(1, MAX_FREQ_HZ),
+            amp_start: a0.min(100),
+            amp_end: a1.min(100),
+        };
+        if steps.push(step).is_err() {
+            return Err(());
+        }
+    }
+    if steps.is_empty() {
+        return Err(());
+    }
+    Ok(steps)
+}
+
+fn calc_pwm_params(freq_mhz: u32, amp_pct: u8, master_pct: u8) -> (u16, u16) {
+    let eff_amp = ((amp_pct as u32) * (master_pct as u32) + 50) / 100;
+    if freq_mhz == 0 || eff_amp == 0 {
+        return (499, 0); // 10 ms silent idle period, 0 us high
+    }
+
+    let freq = (freq_mhz as f32 / 1000.0).clamp(0.8, MAX_FREQ_HZ as f32);
+    let period_ticks = ((TICK_HZ / freq + 0.5) as u32).clamp(125, u16::MAX as u32 + 1);
+    let period = (period_ticks - 1) as u16;
+
+    // Hard safety limits: <= 2000 us (100 ticks) AND <= 80% duty cycle
+    let max_safe_ticks = ((period_ticks * 8) / 10).min(MAX_HIGH_TICKS as u32);
+    let high_ticks = (eff_amp.min(max_safe_ticks)) as u16;
+    (period, high_ticks)
+}
+
+/// Hardware MCPWM engine: drives GPIO1 with exact hardware pulse widths (0..=2000 us)
+/// and runs programmable multi-segment Coyote-style waveforms with zero Wi-Fi jitter.
 #[embassy_executor::task]
 async fn pwm_task(mcpwm_periph: MCPWM0<'static>, gp1: GPIO1<'static>) {
     // 160 MHz / (159 + 1) = 1 MHz via PCR pwm_div_num=159, MCPWM clk_prescale=0
@@ -75,39 +222,184 @@ async fn pwm_task(mcpwm_periph: MCPWM0<'static>, gp1: GPIO1<'static>) {
         .with_pin_a(gp1, PwmPinConfig::UP_ACTIVE_HIGH);
     pwm_pin.set_timestamp(0);
 
+    let mut timer_running = false;
+    let mut prev_high_ticks: u16 = 0;
+
     loop {
-        let freq_mhz = TARGET_FREQ_MHZ.load(Ordering::Relaxed);
-        if freq_mhz == 0 {
-            pwm_pin.set_timestamp(0);
-            Timer::after_millis(3).await;
-            mcpwm.timer0.stop();
-        } else {
-            let freq = freq_mhz as f32 / 1000.0;
-            // Fixed 40 us per tick (1 MHz / 40 = 25,000 Hz):
-            // 2 ms = 50 ticks exact, period up to 65536 ticks (~0.38 Hz .. 400 Hz)
-            let timer_prescaler = 39u8;
-            let tick_hz = 25_000.0_f32;
-            let high_ticks = 50u16;
+        let mode = {
+            let st = STATE.lock().await;
+            st.mode.clone()
+        };
 
-            let period_ticks = ((tick_hz / freq + 0.5) as u32)
-                .clamp((high_ticks as u32) + 2, u16::MAX as u32 + 1);
-            let period = (period_ticks - 1) as u16;
+        match mode {
+            OutputMode::Off => {
+                if timer_running {
+                    pwm_pin.set_timestamp(0);
+                    Timer::after_millis(3).await;
+                    mcpwm.timer0.stop();
+                    timer_running = false;
+                    prev_high_ticks = 0;
+                }
+                {
+                    let mut st = STATE.lock().await;
+                    st.cur_freq_mhz = 0;
+                    st.cur_pulse_us = 0;
+                    st.cur_step = 0;
+                    st.total_steps = 0;
+                }
+                CONFIG_CHANGED.wait().await;
+            }
+            OutputMode::Constant { freq_mhz } => {
+                let master = MASTER_POWER.load(Ordering::Relaxed);
+                let (period, high_ticks) = calc_pwm_params(freq_mhz, 100, master);
+                apply_pwm(
+                    &mut mcpwm.timer0,
+                    &mut pwm_pin,
+                    &clock_cfg,
+                    period,
+                    high_ticks,
+                    &mut timer_running,
+                    &mut prev_high_ticks,
+                );
+                {
+                    let mut st = STATE.lock().await;
+                    st.cur_freq_mhz = freq_mhz;
+                    st.cur_pulse_us = high_ticks * (TICK_US as u16);
+                    st.cur_step = 0;
+                    st.total_steps = 0;
+                }
+                CONFIG_CHANGED.wait().await;
+            }
+            OutputMode::Waveform { steps, looping } => {
+                let total_steps = steps.len() as u8;
+                let mut step_idx: usize = 0;
+                let mut step_start = Instant::now();
 
-            pwm_pin.set_timestamp(0);
-            Timer::after_millis(3).await;
-            mcpwm.timer0.stop();
-            pwm_pin.set_timestamp(high_ticks);
-            let timer_cfg = clock_cfg.timer_clock_with_prescaler(
-                period,
-                PwmWorkingMode::Increase,
-                timer_prescaler,
-            );
-            mcpwm.timer0.set_counter(0, CounterDirection::Increasing);
-            mcpwm.timer0.start(timer_cfg);
+                'wave: loop {
+                    if step_idx >= steps.len() {
+                        if looping {
+                            step_idx = 0;
+                            step_start = Instant::now();
+                        } else {
+                            {
+                                let mut st = STATE.lock().await;
+                                st.mode = OutputMode::Off;
+                            }
+                            break 'wave;
+                        }
+                    }
+
+                    let step = steps[step_idx];
+                    let elapsed_ms = step_start.elapsed().as_millis() as u32;
+                    let dur_ms = step.duration_ms as u32;
+
+                    if elapsed_ms >= dur_ms {
+                        step_idx += 1;
+                        step_start = Instant::now();
+                        continue 'wave;
+                    }
+
+                    let frac = (elapsed_ms as f32) / (dur_ms as f32);
+                    let f0 = step.freq_start_hz as f32;
+                    let f1 = step.freq_end_hz as f32;
+                    let freq = f0 + (f1 - f0) * frac;
+                    let freq_mhz = (freq * 1000.0 + 0.5) as u32;
+
+                    let a0 = step.amp_start as f32;
+                    let a1 = step.amp_end as f32;
+                    let amp = (a0 + (a1 - a0) * frac + 0.5) as u8;
+
+                    let master = MASTER_POWER.load(Ordering::Relaxed);
+                    let (period, high_ticks) = calc_pwm_params(freq_mhz, amp, master);
+
+                    apply_pwm(
+                        &mut mcpwm.timer0,
+                        &mut pwm_pin,
+                        &clock_cfg,
+                        period,
+                        high_ticks,
+                        &mut timer_running,
+                        &mut prev_high_ticks,
+                    );
+
+                    {
+                        let mut st = STATE.lock().await;
+                        st.cur_freq_mhz = if high_ticks > 0 { freq_mhz } else { 0 };
+                        st.cur_pulse_us = high_ticks * (TICK_US as u16);
+                        st.cur_step = (step_idx + 1) as u8;
+                        st.total_steps = total_steps;
+                    }
+
+                    let remain_ms = (dur_ms - elapsed_ms) as u64;
+                    let wait_ms = remain_ms.min(WAVE_UPDATE_MS);
+                    if let Either::Second(_) =
+                        select(Timer::after_millis(wait_ms), CONFIG_CHANGED.wait()).await
+                    {
+                        // Re-check if mode changed (or only master power changed)
+                        let still_same_wave = {
+                            let st = STATE.lock().await;
+                            matches!(st.mode, OutputMode::Waveform { .. })
+                                && st.total_steps == total_steps
+                        };
+                        // If a new WAVE/OFF/FREQ arrived, restart outer loop; if only POWER changed, keep going!
+                        if !still_same_wave {
+                            break 'wave;
+                        }
+                        // Check if step_idx was reset by a new WAVE command (handled via total_steps/flag)
+                        let reset_flag = {
+                            let st = STATE.lock().await;
+                            st.cur_step == 0
+                        };
+                        if reset_flag {
+                            break 'wave;
+                        }
+                    }
+                }
+            }
         }
-
-        CONFIG_CHANGED.wait().await;
     }
+}
+
+fn apply_pwm(
+    timer0: &mut esp_hal::mcpwm::timer::Timer<0, MCPWM0<'static>>,
+    pwm_pin: &mut esp_hal::mcpwm::operator::PwmPin<'static, MCPWM0<'static>, 0, true>,
+    clock_cfg: &PeripheralClockConfig,
+    period: u16,
+    high_ticks: u16,
+    timer_running: &mut bool,
+    prev_high_ticks: &mut u16,
+) {
+    pwm_pin.set_timestamp(high_ticks);
+
+    if !*timer_running {
+        let timer_cfg = clock_cfg
+            .timer_clock_with_prescaler(period, PwmWorkingMode::Increase, TIMER_PRESCALER)
+            .with_period_updating_method(PeriodUpdatingMethod::Immediately);
+        timer0.set_counter(0, CounterDirection::Increasing);
+        timer0.start(timer_cfg);
+        *timer_running = true;
+        *prev_high_ticks = high_ticks;
+        return;
+    }
+
+    let cur_cnt = timer0.status().0;
+    // Safe instant jump if pin is guaranteed LOW (either previous pulse was 0 or counter > 2.2ms)
+    // and either waking from silence or current counter already passed the new period.
+    let safe_low = *prev_high_ticks == 0 || cur_cnt > (MAX_HIGH_TICKS + 10);
+    if safe_low && (*prev_high_ticks == 0 && high_ticks > 0 || cur_cnt > period) {
+        let timer_cfg = clock_cfg
+            .timer_clock_with_prescaler(period, PwmWorkingMode::Increase, TIMER_PRESCALER)
+            .with_period_updating_method(PeriodUpdatingMethod::Immediately);
+        timer0.set_counter(0, CounterDirection::Increasing);
+        timer0.start(timer_cfg);
+    } else {
+        // Seamless shadow update on TEZ (zero pulse stretching / zero glitches)
+        let timer_cfg = clock_cfg
+            .timer_clock_with_prescaler(period, PwmWorkingMode::Increase, TIMER_PRESCALER)
+            .with_period_updating_method(PeriodUpdatingMethod::TimerEqualsZero);
+        timer0.start(timer_cfg);
+    }
+    *prev_high_ticks = high_ticks;
 }
 
 #[embassy_executor::task]
@@ -156,10 +448,10 @@ async fn net_task(mut runner: Runner<'static, Interface>) {
 
 #[embassy_executor::task]
 async fn usb_serial_task(mut usb_serial: UsbSerialJtag<'static, esp_hal::Async>) {
-    let mut rx_buf = [0u8; 64];
-    let mut line_buf = [0u8; 64];
+    let mut rx_buf = [0u8; 128];
+    let mut line_buf = [0u8; 1024];
     let mut line_len = 0usize;
-    let mut resp = String::<128>::new();
+    let mut resp = String::<160>::new();
 
     loop {
         match usb_serial.read(&mut rx_buf).await {
@@ -168,48 +460,7 @@ async fn usb_serial_task(mut usb_serial: UsbSerialJtag<'static, esp_hal::Async>)
                     if b == b'\r' || b == b'\n' {
                         if line_len > 0 {
                             if let Ok(line) = core::str::from_utf8(&line_buf[..line_len]) {
-                                if line.trim().eq_ignore_ascii_case("WIFI") {
-                                    resp.clear();
-                                    let st = WIFI_STATUS.lock().await;
-                                    let ip = IP_PACKED.load(Ordering::Relaxed);
-                                    if ip == 0 {
-                                        let _ =
-                                            core::write!(resp, "WIFI {} (no IP)\r\n", st.as_str());
-                                    } else {
-                                        let oct = ip.to_be_bytes();
-                                        let _ = core::write!(
-                                            resp,
-                                            "WIFI {} IP={}.{}.{}.{}\r\n",
-                                            st.as_str(),
-                                            oct[0],
-                                            oct[1],
-                                            oct[2],
-                                            oct[3]
-                                        );
-                                    }
-                                } else if line.trim().eq_ignore_ascii_case("DBG") {
-                                    resp.clear();
-                                    let pcr = PCR::regs().pwm_clk_conf().read();
-                                    let clk = MCPWM0::regs().clk_cfg().read().clk_prescale().bits();
-                                    let cfg0 = MCPWM0::regs().timer(0).cfg0().read();
-                                    let t0 = MCPWM0::regs().timer(0).status().read().value().bits();
-                                    Timer::after_millis(100).await;
-                                    let t1 = MCPWM0::regs().timer(0).status().read().value().bits();
-                                    let _ = core::write!(
-                                        resp,
-                                        "DBG sel={} div={} en={} clk_pre={} t_pre={} per={} t0={} t1={}\r\n",
-                                        pcr.pwm_clkm_sel().bits(),
-                                        pcr.pwm_div_num().bits(),
-                                        pcr.pwm_clkm_en().bit_is_set(),
-                                        clk,
-                                        cfg0.prescale().bits(),
-                                        cfg0.period().bits(),
-                                        t0,
-                                        t1
-                                    );
-                                } else {
-                                    handle_command(line, &mut resp);
-                                }
+                                handle_command(line, true, &mut resp).await;
                                 if !resp.is_empty() {
                                     let _ = usb_serial.write_all(resp.as_bytes()).await;
                                     let _ = usb_serial.flush().await;
@@ -231,7 +482,7 @@ async fn usb_serial_task(mut usb_serial: UsbSerialJtag<'static, esp_hal::Async>)
     }
 }
 
-fn handle_command(line: &str, out: &mut String<128>) {
+async fn handle_command(line: &str, allow_dbg: bool, out: &mut String<160>) {
     out.clear();
     let cmd = line.trim();
     if cmd.is_empty() {
@@ -239,7 +490,11 @@ fn handle_command(line: &str, out: &mut String<128>) {
     }
 
     if cmd.eq_ignore_ascii_case("OFF") || cmd.eq_ignore_ascii_case("STOP") {
-        TARGET_FREQ_MHZ.store(0, Ordering::Relaxed);
+        {
+            let mut st = STATE.lock().await;
+            st.mode = OutputMode::Off;
+            st.cur_step = 0;
+        }
         CONFIG_CHANGED.signal(());
         let _ = out.push_str("OK OFF\r\n");
         return;
@@ -250,63 +505,186 @@ fn handle_command(line: &str, out: &mut String<128>) {
         return;
     }
 
-    if cmd.eq_ignore_ascii_case("STATUS") {
-        let freq_mhz = TARGET_FREQ_MHZ.load(Ordering::Relaxed);
-        if freq_mhz == 0 {
-            let _ = out.push_str("STATUS OFF\r\n");
+    if cmd.eq_ignore_ascii_case("WIFI") {
+        let st = WIFI_STATUS.lock().await;
+        let ip = IP_PACKED.load(Ordering::Relaxed);
+        if ip == 0 {
+            let _ = core::write!(out, "WIFI {} (no IP)\r\n", st.as_str());
         } else {
-            let hz_int = freq_mhz / 1000;
-            let hz_frac = freq_mhz % 1000;
+            let oct = ip.to_be_bytes();
             let _ = core::write!(
                 out,
-                "STATUS {}.{:03}Hz (pulse={}us)\r\n",
-                hz_int,
-                hz_frac,
-                PULSE_HIGH_US
+                "WIFI {} IP={}.{}.{}.{}\r\n",
+                st.as_str(),
+                oct[0],
+                oct[1],
+                oct[2],
+                oct[3]
             );
         }
         return;
     }
 
-    let freq_str = if let Some(rest) = cmd.strip_prefix("FREQ ") {
-        rest.trim()
-    } else if let Some(rest) = cmd.strip_prefix("freq ") {
-        rest.trim()
-    } else if let Some(rest) = cmd.strip_prefix("F ") {
-        rest.trim()
-    } else if let Some(rest) = cmd.strip_prefix("f ") {
-        rest.trim()
-    } else {
-        cmd
-    };
+    if allow_dbg && cmd.eq_ignore_ascii_case("DBG") {
+        let pcr = PCR::regs().pwm_clk_conf().read();
+        let clk = MCPWM0::regs().clk_cfg().read().clk_prescale().bits();
+        let cfg0 = MCPWM0::regs().timer(0).cfg0().read();
+        let t0 = MCPWM0::regs().timer(0).status().read().value().bits();
+        Timer::after_millis(100).await;
+        let t1 = MCPWM0::regs().timer(0).status().read().value().bits();
+        let _ = core::write!(
+            out,
+            "DBG sel={} div={} en={} clk_pre={} t_pre={} per={} t0={} t1={}\r\n",
+            pcr.pwm_clkm_sel().bits(),
+            pcr.pwm_div_num().bits(),
+            pcr.pwm_clkm_en().bit_is_set(),
+            clk,
+            cfg0.prescale().bits(),
+            cfg0.period().bits(),
+            t0,
+            t1
+        );
+        return;
+    }
+
+    if cmd.eq_ignore_ascii_case("STATUS") {
+        let master = MASTER_POWER.load(Ordering::Relaxed);
+        let st = STATE.lock().await;
+        let mode_str = match st.mode {
+            OutputMode::Off => "OFF",
+            OutputMode::Constant { .. } => "CONST",
+            OutputMode::Waveform { .. } => "WAVE",
+        };
+        let _ = core::write!(
+            out,
+            "STATUS mode={} power={}% freq={}.{:01}Hz pulse={}us step={}/{}\r\n",
+            mode_str,
+            master,
+            st.cur_freq_mhz / 1000,
+            (st.cur_freq_mhz % 1000) / 100,
+            st.cur_pulse_us,
+            st.cur_step,
+            st.total_steps
+        );
+        return;
+    }
+
+    // POWER <0..100> or P <0..100>
+    if let Some(rest) = strip_prefix_ci(cmd, "POWER ").or_else(|| strip_prefix_ci(cmd, "P ")) {
+        match rest.trim().parse::<u8>() {
+            Ok(p) if p <= 100 => {
+                MASTER_POWER.store(p, Ordering::Relaxed);
+                CONFIG_CHANGED.signal(());
+                let _ = core::write!(out, "OK POWER {}% (max {}us)\r\n", p, (p as u32) * TICK_US);
+            }
+            _ => {
+                let _ = out.push_str("ERR power 0..100\r\n");
+            }
+        }
+        return;
+    }
+
+    // PRESET <1..6>
+    if let Some(rest) = strip_prefix_ci(cmd, "PRESET ") {
+        match rest.trim().parse::<u8>().ok().and_then(build_preset) {
+            Some(steps) => {
+                let n = steps.len();
+                {
+                    let mut st = STATE.lock().await;
+                    st.mode = OutputMode::Waveform {
+                        steps,
+                        looping: true,
+                    };
+                    st.cur_step = 0; // force restart of waveform loop
+                }
+                CONFIG_CHANGED.signal(());
+                let _ = core::write!(out, "OK PRESET {} steps\r\n", n);
+            }
+            None => {
+                let _ = out.push_str("ERR preset 1..6\r\n");
+            }
+        }
+        return;
+    }
+
+    // WAVE <dur,f0,f1,a0,a1;...> or WAVE_ONCE <...>
+    if let Some((spec, looping)) = strip_prefix_ci(cmd, "WAVE_ONCE ")
+        .map(|s| (s, false))
+        .or_else(|| strip_prefix_ci(cmd, "WAVE ").map(|s| (s, true)))
+    {
+        match parse_wave_steps(spec) {
+            Ok(steps) => {
+                let n = steps.len();
+                {
+                    let mut st = STATE.lock().await;
+                    st.mode = OutputMode::Waveform { steps, looping };
+                    st.cur_step = 0; // signal waveform restart
+                }
+                CONFIG_CHANGED.signal(());
+                let _ = core::write!(
+                    out,
+                    "OK {} {} steps\r\n",
+                    if looping { "WAVE" } else { "WAVE_ONCE" },
+                    n
+                );
+            }
+            Err(_) => {
+                let _ = out.push_str("ERR wave format\r\n");
+            }
+        }
+        return;
+    }
+
+    // Constant frequency: FREQ <hz>, F <hz>, or raw <hz>
+    let freq_str = strip_prefix_ci(cmd, "FREQ ")
+        .or_else(|| strip_prefix_ci(cmd, "F "))
+        .unwrap_or(cmd)
+        .trim();
 
     match freq_str.parse::<f32>() {
         Ok(freq) if freq.is_finite() && freq >= 0.0 => {
             if freq == 0.0 {
-                TARGET_FREQ_MHZ.store(0, Ordering::Relaxed);
+                {
+                    let mut st = STATE.lock().await;
+                    st.mode = OutputMode::Off;
+                    st.cur_step = 0;
+                }
                 CONFIG_CHANGED.signal(());
                 let _ = out.push_str("OK OFF\r\n");
-            } else if freq > MAX_FREQ_HZ {
+            } else if freq > MAX_FREQ_HZ as f32 {
                 let _ = out.push_str("ERR max 400Hz\r\n");
             } else {
                 let freq_mhz = ((freq * 1000.0) + 0.5) as u32;
-                let freq_mhz = freq_mhz.clamp(200, 400_000);
-                TARGET_FREQ_MHZ.store(freq_mhz, Ordering::Relaxed);
+                let freq_mhz = freq_mhz.clamp(800, (MAX_FREQ_HZ as u32) * 1000);
+                {
+                    let mut st = STATE.lock().await;
+                    st.mode = OutputMode::Constant { freq_mhz };
+                    st.cur_step = 0;
+                }
                 CONFIG_CHANGED.signal(());
-                let hz_int = freq_mhz / 1000;
-                let hz_frac = freq_mhz % 1000;
+                let master = MASTER_POWER.load(Ordering::Relaxed);
+                let (_, high_ticks) = calc_pwm_params(freq_mhz, 100, master);
                 let _ = core::write!(
                     out,
-                    "OK {}.{:03}Hz (pulse={}us)\r\n",
-                    hz_int,
-                    hz_frac,
-                    PULSE_HIGH_US
+                    "OK {}.{:01}Hz (power={}% pulse={}us)\r\n",
+                    freq_mhz / 1000,
+                    (freq_mhz % 1000) / 100,
+                    master,
+                    high_ticks * (TICK_US as u16)
                 );
             }
         }
         _ => {
             let _ = out.push_str("ERR\r\n");
         }
+    }
+}
+
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
     }
 }
 
@@ -320,8 +698,7 @@ async fn main(spawner: Spawner) {
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
 
-    spawner
-        .spawn(pwm_task(peripherals.MCPWM0, peripherals.GPIO1).unwrap());
+    spawner.spawn(pwm_task(peripherals.MCPWM0, peripherals.GPIO1).unwrap());
 
     let usb_serial = UsbSerialJtag::new(peripherals.USB_DEVICE).into_async();
     spawner.spawn(usb_serial_task(usb_serial).unwrap());
@@ -343,15 +720,15 @@ async fn main(spawner: Spawner) {
     spawner.spawn(net_task(runner).unwrap());
 
     let mut rx_meta = [PacketMetadata::EMPTY; 4];
-    let mut rx_buf = [0u8; 512];
+    let mut rx_buf = [0u8; 1024];
     let mut tx_meta = [PacketMetadata::EMPTY; 4];
     let mut tx_buf = [0u8; 512];
     let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx_buf, &mut tx_meta, &mut tx_buf);
     socket.bind(UDP_PORT).unwrap();
 
-    let mut pkt_buf = [0u8; 128];
-    let mut resp = String::<128>::new();
-    let mut beacon = String::<48>::new();
+    let mut pkt_buf = [0u8; 1024];
+    let mut resp = String::<160>::new();
+    let mut beacon = String::<64>::new();
     let beacon_ep = IpEndpoint::new(Ipv4Addr::BROADCAST.into(), BEACON_PORT);
 
     loop {
@@ -368,7 +745,7 @@ async fn main(spawner: Spawner) {
             Either::First(Ok((n, meta))) => {
                 if let Ok(text) = core::str::from_utf8(&pkt_buf[..n]) {
                     for line in text.lines() {
-                        handle_command(line, &mut resp);
+                        handle_command(line, false, &mut resp).await;
                         if !resp.is_empty() {
                             let _ = socket.send_to(resp.as_bytes(), meta.endpoint).await;
                         }
@@ -381,17 +758,22 @@ async fn main(spawner: Spawner) {
             Either::Second(_) => {
                 if stack.is_config_up() {
                     beacon.clear();
-                    let freq_mhz = TARGET_FREQ_MHZ.load(Ordering::Relaxed);
-                    if freq_mhz == 0 {
-                        let _ = beacon.push_str("BOOSTZAP OFF\n");
-                    } else {
-                        let _ = core::write!(
-                            beacon,
-                            "BOOSTZAP {}.{:03}Hz\n",
-                            freq_mhz / 1000,
-                            freq_mhz % 1000
-                        );
-                    }
+                    let master = MASTER_POWER.load(Ordering::Relaxed);
+                    let st = STATE.lock().await;
+                    let mode_str = match st.mode {
+                        OutputMode::Off => "OFF",
+                        OutputMode::Constant { .. } => "CONST",
+                        OutputMode::Waveform { .. } => "WAVE",
+                    };
+                    let _ = core::write!(
+                        beacon,
+                        "BOOSTZAP {} P={} F={}.{:01}Hz {}us\n",
+                        mode_str,
+                        master,
+                        st.cur_freq_mhz / 1000,
+                        (st.cur_freq_mhz % 1000) / 100,
+                        st.cur_pulse_us
+                    );
                     let _ = socket.send_to(beacon.as_bytes(), beacon_ep).await;
                 }
             }

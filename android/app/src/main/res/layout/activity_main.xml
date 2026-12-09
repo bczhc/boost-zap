@@ -9,33 +9,51 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
-        android:padding="16dp">
+        android:padding="14dp">
 
-        <TextView
-            android:layout_width="wrap_content"
+        <!-- 标题 + 紧急停止 -->
+        <LinearLayout
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="BoostZap 无线控制器"
-            android:textSize="22sp"
-            android:textStyle="bold"
-            android:layout_marginBottom="12dp" />
+            android:orientation="horizontal"
+            android:gravity="center_vertical"
+            android:layout_marginBottom="10dp">
+
+            <TextView
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="BoostZap 波形控制器"
+                android:textSize="21sp"
+                android:textStyle="bold" />
+
+            <Button
+                android:id="@+id/emergencyStopButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:backgroundTint="#DC2626"
+                android:textColor="#FFFFFF"
+                android:textStyle="bold"
+                android:text="紧急停止" />
+        </LinearLayout>
 
         <!-- 连接状态区 -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:orientation="vertical"
-            android:padding="12dp"
+            android:padding="10dp"
             android:background="#1A888888"
-            android:layout_marginBottom="12dp">
+            android:layout_marginBottom="10dp">
 
             <TextView
                 android:id="@+id/statusText"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="状态: 正在扫描设备..."
-                android:textSize="15sp"
+                android:text="状态: 正在扫描热点设备..."
+                android:textSize="14sp"
                 android:textStyle="bold"
-                android:layout_marginBottom="8dp" />
+                android:layout_marginBottom="6dp" />
 
             <LinearLayout
                 android:layout_width="match_parent"
@@ -47,112 +65,188 @@
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:hint="设备 IP (自动发现)"
+                    android:hint="ESP32 IP (自动发现)"
                     android:inputType="text"
                     android:singleLine="true"
-                    android:layout_marginEnd="8dp" />
+                    android:layout_marginEnd="6dp" />
 
                 <Button
                     android:id="@+id/scanButton"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="自动扫描"
-                    android:layout_marginEnd="6dp" />
+                    android:text="扫描"
+                    android:layout_marginEnd="4dp" />
 
                 <Button
-                    android:id="@+id/pingButton"
+                    android:id="@+id/statusButton"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="Ping" />
+                    android:text="状态" />
             </LinearLayout>
         </LinearLayout>
 
-        <!-- 频率控制区 -->
+        <!-- 总强度控制区 (Master Power) -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:orientation="vertical"
             android:padding="12dp"
             android:background="#1A888888"
-            android:layout_marginBottom="12dp">
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="频率控制 (固定 2ms 高电平脉冲)"
-                android:textSize="15sp"
-                android:textStyle="bold"
-                android:layout_marginBottom="8dp" />
+            android:layout_marginBottom="10dp">
 
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:orientation="horizontal"
                 android:gravity="center_vertical"
-                android:layout_marginBottom="8dp">
+                android:layout_marginBottom="4dp">
 
-                <EditText
-                    android:id="@+id/freqInput"
+                <TextView
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:hint="频率 (Hz)"
-                    android:inputType="numberDecimal"
-                    android:text="100"
-                    android:singleLine="true"
-                    android:layout_marginEnd="8dp" />
+                    android:text="总强度上限 (脉宽缩放)"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
 
-                <Button
-                    android:id="@+id/applyButton"
+                <TextView
+                    android:id="@+id/powerValueText"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="应用"
-                    android:layout_marginEnd="6dp" />
-
-                <Button
-                    android:id="@+id/stopButton"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="停止" />
+                    android:text="50% (最高 1000 μs)"
+                    android:textSize="16sp"
+                    android:textStyle="bold"
+                    android:textColor="#0EA5E9" />
             </LinearLayout>
 
             <SeekBar
-                android:id="@+id/freqSeekBar"
+                android:id="@+id/powerSeekBar"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:max="400"
-                android:progress="100"
+                android:max="100"
+                android:progress="50"
+                android:layout_marginBottom="6dp" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/powerMinus5"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="-5%"
+                    android:layout_marginEnd="4dp" />
+
+                <Button
+                    android:id="@+id/powerMinus1"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="-1%"
+                    android:layout_marginEnd="4dp" />
+
+                <Button
+                    android:id="@+id/powerPlus1"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="+1%"
+                    android:layout_marginEnd="4dp" />
+
+                <Button
+                    android:id="@+id/powerPlus5"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="+5%" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <!-- 可编程波形预览与播放 -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:padding="12dp"
+            android:background="#1A888888"
+            android:layout_marginBottom="10dp">
+
+            <TextView
+                android:id="@+id/currentWaveTitle"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="当前波形: 呼吸"
+                android:textSize="15sp"
+                android:textStyle="bold"
                 android:layout_marginBottom="8dp" />
+
+            <com.example.template.WaveformView
+                android:id="@+id/waveformView"
+                android:layout_width="match_parent"
+                android:layout_height="155dp"
+                android:layout_marginBottom="8dp" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:layout_marginBottom="8dp">
+
+                <Button
+                    android:id="@+id/playLoopButton"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="循环播放"
+                    android:layout_marginEnd="4dp" />
+
+                <Button
+                    android:id="@+id/playOnceButton"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="单次播放"
+                    android:layout_marginEnd="4dp" />
+
+                <Button
+                    android:id="@+id/stopWaveButton"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="停止" />
+            </LinearLayout>
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="波形库 (点按载入并播放，长按自定义波形可删除):"
+                android:textSize="12sp"
+                android:layout_marginBottom="4dp" />
 
             <HorizontalScrollView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:scrollbars="none"
-                android:layout_marginBottom="8dp">
+                android:scrollbars="none">
 
                 <LinearLayout
-                    android:id="@+id/presetContainer"
+                    android:id="@+id/waveLibraryContainer"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:orientation="horizontal" />
             </HorizontalScrollView>
-
-            <TextView
-                android:id="@+id/periodText"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="周期: 10.000 ms (高 2.000 ms / 低 8.000 ms)"
-                android:textSize="14sp" />
         </LinearLayout>
 
-        <!-- 日志区 -->
+        <!-- 可编程波形段落编辑器 -->
         <LinearLayout
             android:layout_width="match_parent"
-            android:layout_height="0dp"
-            android:layout_weight="1"
+            android:layout_height="wrap_content"
             android:orientation="vertical"
             android:padding="12dp"
-            android:background="#1A888888">
+            android:background="#1A888888"
+            android:layout_marginBottom="10dp">
 
             <LinearLayout
                 android:layout_width="match_parent"
@@ -165,8 +259,130 @@
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
-                    android:text="通讯日志"
+                    android:text="可编程波形编辑器 (最多 32 段)"
                     android:textSize="15sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/addStepButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="+ 加一段" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:id="@+id/stepsContainer"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:layout_marginBottom="8dp" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/newBlankWaveButton"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="新建空白"
+                    android:layout_marginEnd="6dp" />
+
+                <Button
+                    android:id="@+id/saveCustomWaveButton"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="保存为自定义" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <!-- 恒定频率调试区 -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:padding="12dp"
+            android:background="#1A888888"
+            android:layout_marginBottom="10dp">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="恒定频率调试 (1 ~ 400 Hz)"
+                android:textSize="15sp"
+                android:textStyle="bold"
+                android:layout_marginBottom="6dp" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:gravity="center_vertical"
+                android:layout_marginBottom="6dp">
+
+                <EditText
+                    android:id="@+id/freqInput"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:hint="频率 (Hz)"
+                    android:inputType="numberDecimal"
+                    android:text="60"
+                    android:singleLine="true"
+                    android:layout_marginEnd="6dp" />
+
+                <Button
+                    android:id="@+id/applyFreqButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="恒频输出" />
+            </LinearLayout>
+
+            <SeekBar
+                android:id="@+id/freqSeekBar"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:max="400"
+                android:progress="60"
+                android:layout_marginBottom="6dp" />
+
+            <HorizontalScrollView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:scrollbars="none">
+
+                <LinearLayout
+                    android:id="@+id/freqPresetContainer"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:orientation="horizontal" />
+            </HorizontalScrollView>
+        </LinearLayout>
+
+        <!-- 日志区 -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:padding="10dp"
+            android:background="#1A888888">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:gravity="center_vertical"
+                android:layout_marginBottom="4dp">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="通讯日志"
+                    android:textSize="14sp"
                     android:textStyle="bold" />
 
                 <Button
@@ -180,7 +396,7 @@
                 android:id="@+id/logText"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:minHeight="160dp"
+                android:minHeight="110dp"
                 android:fontFamily="monospace"
                 android:textSize="12sp"
                 android:textIsSelectable="true" />
