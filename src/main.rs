@@ -15,7 +15,7 @@ use embassy_time::{Duration, Timer};
 use embedded_io_async::{Read as _, Write as _};
 use esp_hal::clock::CpuClock;
 use esp_hal::mcpwm::operator::PwmPinConfig;
-use esp_hal::mcpwm::timer::PwmWorkingMode;
+use esp_hal::mcpwm::timer::{CounterDirection, PwmWorkingMode};
 use esp_hal::mcpwm::{McPwm, PeripheralClockConfig};
 use esp_hal::peripherals::{GPIO1, MCPWM0, PCR};
 use esp_hal::rng::Rng;
@@ -58,17 +58,16 @@ async fn set_wifi_status(msg: &str) {
 /// without any CPU/Wi-Fi interrupt jitter.
 #[embassy_executor::task]
 async fn pwm_task(mcpwm_periph: MCPWM0<'static>, gp1: GPIO1<'static>) {
-    // 160 MHz / (159 + 1) = 1 MHz peripheral clock (1 us base tick)
-    let clock_cfg = PeripheralClockConfig::with_prescaler(159);
+    // 160 MHz / (159 + 1) = 1 MHz via PCR pwm_div_num=159, MCPWM clk_prescale=0
+    let clock_cfg = PeripheralClockConfig::with_prescaler(0);
     let mut mcpwm = McPwm::new(mcpwm_periph, clock_cfg);
-    // Ensure PCR divider is 1 (pwm_div_num=0) and MCPWM clk_prescale=159 after clock gate is enabled
     unsafe {
         PCR::regs()
             .pwm_clk_conf()
-            .modify(|_, w| w.pwm_div_num().bits(0));
+            .modify(|_, w| w.pwm_div_num().bits(159));
         MCPWM0::regs()
             .clk_cfg()
-            .write(|w| w.clk_prescale().bits(159));
+            .write(|w| w.clk_prescale().bits(0));
     }
     mcpwm.operator0.set_timer(&mcpwm.timer0);
     let mut pwm_pin = mcpwm
@@ -84,13 +83,11 @@ async fn pwm_task(mcpwm_periph: MCPWM0<'static>, gp1: GPIO1<'static>) {
             mcpwm.timer0.stop();
         } else {
             let freq = freq_mhz as f32 / 1000.0;
-            let (timer_prescaler, tick_hz, high_ticks) = if freq >= 2.0 {
-                // 10 us per tick -> 2 ms = 200 ticks
-                (9u8, 100_000.0_f32, 200u16)
-            } else {
-                // 100 us per tick -> 2 ms = 20 ticks
-                (99u8, 10_000.0_f32, 20u16)
-            };
+            // Fixed 40 us per tick (1 MHz / 40 = 25,000 Hz):
+            // 2 ms = 50 ticks exact, period up to 65536 ticks (~0.38 Hz .. 400 Hz)
+            let timer_prescaler = 39u8;
+            let tick_hz = 25_000.0_f32;
+            let high_ticks = 50u16;
 
             let period_ticks = ((tick_hz / freq + 0.5) as u32)
                 .clamp((high_ticks as u32) + 2, u16::MAX as u32 + 1);
@@ -105,6 +102,7 @@ async fn pwm_task(mcpwm_periph: MCPWM0<'static>, gp1: GPIO1<'static>) {
                 PwmWorkingMode::Increase,
                 timer_prescaler,
             );
+            mcpwm.timer0.set_counter(0, CounterDirection::Increasing);
             mcpwm.timer0.start(timer_cfg);
         }
 
