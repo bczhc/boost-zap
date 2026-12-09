@@ -6,6 +6,7 @@ import android.graphics.Color
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.widget.EditText
@@ -390,7 +391,7 @@ class MainActivity : AppCompatActivity() {
                     orientation = LinearLayout.HORIZONTAL
                     val lp = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        dp(76),
                     )
                     lp.setMargins(0, 0, 0, dp(8))
                     layoutParams = lp
@@ -406,7 +407,7 @@ class MainActivity : AppCompatActivity() {
                 )
                 strokeColor = if (isSelected) Color.parseColor("#22D3EE") else Color.parseColor("#2D3748")
                 strokeWidth = dp(if (isSelected) 2 else 1)
-                val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
                 if (i % 2 == 0) lp.setMargins(0, 0, dp(4), 0) else lp.setMargins(dp(4), 0, 0, 0)
                 layoutParams = lp
                 isClickable = true
@@ -431,7 +432,12 @@ class MainActivity : AppCompatActivity() {
 
             val inner = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(dp(12), dp(10), dp(12), dp(10))
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                )
+                setPadding(dp(12), dp(8), dp(12), dp(8))
             }
 
             val titleRow = LinearLayout(this).apply {
@@ -442,6 +448,8 @@ class MainActivity : AppCompatActivity() {
                 text = if (preset.builtIn) preset.name else "★ ${preset.name}"
                 setTextColor(Color.parseColor("#F3F4F6"))
                 textSize = 15f
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
                 paint.isFakeBoldText = true
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             }
@@ -449,6 +457,8 @@ class MainActivity : AppCompatActivity() {
                 text = String.format("%.1fs", preset.totalDurationMs() / 1000.0)
                 setTextColor(Color.parseColor("#22D3EE"))
                 textSize = 11f
+                maxLines = 1
+                setPadding(dp(4), 0, 0, 0)
             }
             titleRow.addView(titleTv)
             titleRow.addView(durTv)
@@ -456,7 +466,9 @@ class MainActivity : AppCompatActivity() {
             val subTv = TextView(this).apply {
                 text = preset.subtitle
                 setTextColor(Color.parseColor("#9CA3AF"))
-                textSize = 12f
+                textSize = 11.5f
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
                 setPadding(0, dp(4), 0, 0)
             }
 
@@ -469,7 +481,7 @@ class MainActivity : AppCompatActivity() {
         // Fill trailing spacer if odd count
         if (allPresets.size % 2 == 1) {
             val spacer = View(this).apply {
-                layoutParams = LinearLayout.LayoutParams(0, 0, 1f).apply {
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
                     setMargins(dp(4), 0, 0, 0)
                 }
             }

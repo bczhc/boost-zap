@@ -131,14 +131,18 @@
                                     android:id="@+id/curveToggleButton"
                                     style="@style/Widget.Material3.Button.OutlinedButton"
                                     android:layout_width="wrap_content"
-                                    android:layout_height="28dp"
-                                    android:minHeight="0dp"
+                                    android:layout_height="wrap_content"
+                                    android:minHeight="30dp"
                                     android:minWidth="0dp"
-                                    android:paddingHorizontal="8dp"
+                                    android:insetTop="0dp"
+                                    android:insetBottom="0dp"
+                                    android:paddingHorizontal="10dp"
+                                    android:paddingVertical="4dp"
                                     android:layout_marginStart="8dp"
+                                    android:maxLines="1"
                                     android:text="能量线性 √E"
                                     android:textSize="11sp"
-                                    app:cornerRadius="14dp"
+                                    app:cornerRadius="15dp"
                                     app:strokeColor="@color/accent_cyan" />
                             </LinearLayout>
 
