@@ -47,7 +47,8 @@ class MainActivity : AppCompatActivity() {
     @Volatile
     private var deviceIp: String? = null
 
-    private var masterPower: Int = 50
+    private var masterPower: Int = 40
+    private var energyLinear: Boolean = true
     private var lastPowerSendMs: Long = 0L
     private var manualFreqHz: Int = 60
 
@@ -110,6 +111,7 @@ class MainActivity : AppCompatActivity() {
         setupListeners()
         selectTab(0)
         refreshWaveLibraryUi()
+        updateCurveUi()
         updatePowerUi(masterPower)
         updateManualFreqUi(manualFreqHz)
         updateLogHeader()
@@ -154,11 +156,19 @@ class MainActivity : AppCompatActivity() {
         binding.connectionPill.setOnClickListener { showConnectionDialog() }
         binding.helpButton.setOnClickListener { showBeginnerGuideDialog() }
 
+        binding.curveToggleButton.setOnClickListener {
+            energyLinear = !energyLinear
+            updateCurveUi()
+            updatePowerUi(masterPower)
+            sendCommand(if (energyLinear) "CURVE ENERGY" else "CURVE LINEAR")
+        }
+
         // Master Power Slider
         binding.powerSlider.addOnChangeListener { _, value, fromUser ->
             if (fromUser) {
                 masterPower = value.roundToInt()
-                updatePowerUi(masterPower)
+                updateCurveUi()
+        updatePowerUi(masterPower)
                 val now = System.currentTimeMillis()
                 if (now - lastPowerSendMs >= 80) {
                     lastPowerSendMs = now
@@ -170,7 +180,8 @@ class MainActivity : AppCompatActivity() {
             override fun onStartTrackingTouch(slider: Slider) {}
             override fun onStopTrackingTouch(slider: Slider) {
                 masterPower = slider.value.roundToInt()
-                updatePowerUi(masterPower)
+                updateCurveUi()
+        updatePowerUi(masterPower)
                 sendCommand("POWER $masterPower")
             }
         })
@@ -284,23 +295,37 @@ class MainActivity : AppCompatActivity() {
     private fun adjustPower(delta: Int) {
         masterPower = (masterPower + delta).coerceIn(0, 100)
         binding.powerSlider.value = masterPower.toFloat()
+        updateCurveUi()
         updatePowerUi(masterPower)
         sendCommand("POWER $masterPower")
     }
 
+    private fun updateCurveUi() {
+        if (energyLinear) {
+            binding.curveToggleButton.text = "能量线性 √E"
+            binding.curveToggleButton.setTextColor(Color.parseColor("#22D3EE"))
+            binding.curveToggleButton.strokeColor = ColorStateList.valueOf(Color.parseColor("#22D3EE"))
+        } else {
+            binding.curveToggleButton.text = "脉宽线性"
+            binding.curveToggleButton.setTextColor(Color.parseColor("#F59E0B"))
+            binding.curveToggleButton.strokeColor = ColorStateList.valueOf(Color.parseColor("#F59E0B"))
+        }
+    }
+
     private fun updatePowerUi(power: Int) {
-        val maxUs = power * 20
-        val relEnergyPct = ((power * power) / 100.0).roundToInt()
+        val maxUs = FeelHelper.strengthToGateUs(power.toDouble(), energyLinear)
+        val relEnergyPct = if (energyLinear) power else ((power * power) / 100.0).roundToInt()
         binding.powerBigText.text = "$power%"
-        binding.powerDetailText.text = "Gate 充能上限 $maxUs μs · 相对反激能量约 $relEnergyPct%"
-        binding.waveformView.setMasterPower(power)
+        binding.powerDetailText.text = "能量约 $relEnergyPct% · Gate 充能上限 $maxUs μs"
+        binding.waveformView.setMasterPower(power, energyLinear)
         updateManualFreqUi(manualFreqHz)
     }
 
     private fun updateManualFreqUi(hz: Int) {
         binding.manualFreqBigText.text = "$hz Hz"
         val periodMs = 1000.0 / hz.coerceAtLeast(1)
-        val chargeUs = (masterPower * 20).coerceAtMost((periodMs * 800.0).roundToInt())
+        val chargeUs = FeelHelper.strengthToGateUs(masterPower.toDouble(), energyLinear)
+            .coerceAtMost((periodMs * 800.0).roundToInt())
         val feel = FeelHelper.describeFreq(hz)
         binding.manualFeelText.text =
             String.format("%s · 周期 %.1fms · 充能 %dμs", feel, periodMs, chargeUs)
@@ -620,10 +645,16 @@ class MainActivity : AppCompatActivity() {
         addSliderRow("持续时长", 50f, 5000f, 50f, durMs.toFloat(), { "${it} ms (${String.format("%.2f", it / 1000.0)}s)" }) {
             durMs = it
         }
-        addSliderRow("起始强度", 0f, 100f, 1f, a0.toFloat(), { "$it% (Gate ${(it * masterPower * 20) / 100} μs)" }) {
+        addSliderRow("起始强度", 0f, 100f, 1f, a0.toFloat(), {
+            val us = FeelHelper.strengthToGateUs((it * masterPower) / 100.0, energyLinear)
+            "$it% (Gate $us μs)"
+        }) {
             a0 = it
         }
-        addSliderRow("结束强度", 0f, 100f, 1f, a1.toFloat(), { "$it% (Gate ${(it * masterPower * 20) / 100} μs)" }) {
+        addSliderRow("结束强度", 0f, 100f, 1f, a1.toFloat(), {
+            val us = FeelHelper.strengthToGateUs((it * masterPower) / 100.0, energyLinear)
+            "$it% (Gate $us μs)"
+        }) {
             a1 = it
         }
         addSliderRow("起始频率", 1f, 400f, 1f, f0.toFloat(), { "$it Hz · ${FeelHelper.describeFreq(it)}" }) {

@@ -3,7 +3,7 @@
 
 use core::fmt::Write as _;
 use core::net::Ipv4Addr;
-use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use embassy_executor::Spawner;
 use embassy_futures::select::{Either, select};
 use embassy_net::udp::{PacketMetadata, UdpSocket};
@@ -104,9 +104,11 @@ impl SharedState {
     }
 }
 
-/// Global master intensity scale (0..=100%). Defaults to 50% (max 1000 us) on boot for safety.
-static MASTER_POWER: AtomicU8 = AtomicU8::new(50);
-/// Monotonic generation counter incremented on every mode/waveform switch (never by POWER).
+/// Global master intensity scale (0..=100%). Defaults to 40% on boot for comfortable start.
+static MASTER_POWER: AtomicU8 = AtomicU8::new(40);
+/// True = perceptual energy-linear mapping (pulse_us ∝ sqrt(strength)), False = raw linear pulse_us.
+static ENERGY_LINEAR: AtomicBool = AtomicBool::new(true);
+/// Monotonic generation counter incremented on every mode/waveform switch (never by POWER/CURVE).
 static WAVE_GEN: AtomicU32 = AtomicU32::new(0);
 static STATE: Mutex<CriticalSectionRawMutex, SharedState> = Mutex::new(SharedState::new());
 static CONFIG_CHANGED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
@@ -119,45 +121,112 @@ async fn set_wifi_status(msg: &str) {
     let _ = s.push_str(msg);
 }
 
+fn sqrt_f32(x: f32) -> f32 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    // Fast initial guess via IEEE-754 exponent halving + 5 Newton-Raphson steps (exact for f32)
+    let mut y = f32::from_bits((x.to_bits() >> 1) + 0x1fc0_0000);
+    for _ in 0..5 {
+        y = 0.5 * (y + x / y);
+    }
+    y
+}
+
+fn ln_f32(x: f32) -> f32 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    // Decompose x = m * 2^e with m in [0.7071, 1.4142]
+    let bits = x.to_bits();
+    let mut exp = ((bits >> 23) & 0xff) as i32 - 127;
+    let mut m = f32::from_bits((bits & 0x007f_ffff) | 0x3f80_0000);
+    if m > 1.414_213_5 {
+        m *= 0.5;
+        exp += 1;
+    }
+    // ln(m) via atanh series: t = (m - 1) / (m + 1), ln(m) = 2*(t + t^3/3 + t^5/5 + t^7/7)
+    let t = (m - 1.0) / (m + 1.0);
+    let t2 = t * t;
+    let ln_m = 2.0 * t * (1.0 + t2 * (1.0 / 3.0 + t2 * (1.0 / 5.0 + t2 * (1.0 / 7.0))));
+    ln_m + (exp as f32) * core::f32::consts::LN_2
+}
+
+fn exp_f32(x: f32) -> f32 {
+    // x = k * ln(2) + r, |r| <= ln(2)/2
+    let k = (x * core::f32::consts::LOG2_E + if x >= 0.0 { 0.5 } else { -0.5 }) as i32;
+    let r = x - (k as f32) * core::f32::consts::LN_2;
+    // 6th-order Taylor polynomial for exp(r)
+    let exp_r = 1.0
+        + r * (1.0
+            + r * (0.5
+                + r * ((1.0 / 6.0)
+                    + r * ((1.0 / 24.0) + r * ((1.0 / 120.0) + r * (1.0 / 720.0))))));
+    let scale_bits = ((k.clamp(-126, 127) + 127) as u32) << 23;
+    exp_r * f32::from_bits(scale_bits)
+}
+
+/// Perceptually smooth logarithmic frequency interpolation: f0 * (f1 / f0)^frac
+fn interp_freq_log(f0: f32, f1: f32, frac: f32) -> f32 {
+    if (f1 - f0).abs() < 0.01 || f0 <= 0.0 || f1 <= 0.0 {
+        return f0;
+    }
+    f0 * exp_f32(ln_f32(f1 / f0) * frac)
+}
+
 fn build_preset(id: u8) -> Option<Vec<WaveStep, MAX_WAVE_STEPS>> {
     let mut steps = Vec::new();
     match id {
-        // 1: Breathing (呼吸)
+        // 1: Breathing (呼吸起伏)
         1 => {
             let _ = steps.push(WaveStep { duration_ms: 1500, freq_start_hz: 60, freq_end_hz: 60, amp_start: 0, amp_end: 100 });
             let _ = steps.push(WaveStep { duration_ms: 1500, freq_start_hz: 60, freq_end_hz: 60, amp_start: 100, amp_end: 0 });
             let _ = steps.push(WaveStep { duration_ms: 500, freq_start_hz: 60, freq_end_hz: 60, amp_start: 0, amp_end: 0 });
         }
-        // 2: Tide / Wave (潮汐)
+        // 2: Tide / Wave (潮汐海浪)
         2 => {
-            let _ = steps.push(WaveStep { duration_ms: 2000, freq_start_hz: 20, freq_end_hz: 120, amp_start: 20, amp_end: 100 });
-            let _ = steps.push(WaveStep { duration_ms: 2000, freq_start_hz: 120, freq_end_hz: 20, amp_start: 100, amp_end: 20 });
+            let _ = steps.push(WaveStep { duration_ms: 2200, freq_start_hz: 12, freq_end_hz: 110, amp_start: 15, amp_end: 100 });
+            let _ = steps.push(WaveStep { duration_ms: 2200, freq_start_hz: 110, freq_end_hz: 12, amp_start: 100, amp_end: 15 });
         }
-        // 3: Heartbeat (心跳)
+        // 3: Heartbeat (心跳双击)
         3 => {
-            let _ = steps.push(WaveStep { duration_ms: 120, freq_start_hz: 40, freq_end_hz: 40, amp_start: 85, amp_end: 85 });
-            let _ = steps.push(WaveStep { duration_ms: 120, freq_start_hz: 40, freq_end_hz: 40, amp_start: 0, amp_end: 0 });
-            let _ = steps.push(WaveStep { duration_ms: 160, freq_start_hz: 40, freq_end_hz: 40, amp_start: 100, amp_end: 100 });
-            let _ = steps.push(WaveStep { duration_ms: 600, freq_start_hz: 40, freq_end_hz: 40, amp_start: 0, amp_end: 0 });
+            let _ = steps.push(WaveStep { duration_ms: 110, freq_start_hz: 35, freq_end_hz: 35, amp_start: 75, amp_end: 75 });
+            let _ = steps.push(WaveStep { duration_ms: 120, freq_start_hz: 35, freq_end_hz: 35, amp_start: 0, amp_end: 0 });
+            let _ = steps.push(WaveStep { duration_ms: 150, freq_start_hz: 35, freq_end_hz: 35, amp_start: 100, amp_end: 100 });
+            let _ = steps.push(WaveStep { duration_ms: 620, freq_start_hz: 35, freq_end_hz: 35, amp_start: 0, amp_end: 0 });
         }
         // 4: Step Tapping (阶梯敲击)
         4 => {
-            let _ = steps.push(WaveStep { duration_ms: 1000, freq_start_hz: 4, freq_end_hz: 4, amp_start: 90, amp_end: 90 });
+            let _ = steps.push(WaveStep { duration_ms: 1000, freq_start_hz: 4, freq_end_hz: 4, amp_start: 85, amp_end: 85 });
             let _ = steps.push(WaveStep { duration_ms: 1000, freq_start_hz: 12, freq_end_hz: 12, amp_start: 90, amp_end: 90 });
-            let _ = steps.push(WaveStep { duration_ms: 1000, freq_start_hz: 30, freq_end_hz: 30, amp_start: 95, amp_end: 95 });
-            let _ = steps.push(WaveStep { duration_ms: 400, freq_start_hz: 10, freq_end_hz: 10, amp_start: 0, amp_end: 0 });
+            let _ = steps.push(WaveStep { duration_ms: 1000, freq_start_hz: 28, freq_end_hz: 28, amp_start: 95, amp_end: 95 });
+            let _ = steps.push(WaveStep { duration_ms: 450, freq_start_hz: 10, freq_end_hz: 10, amp_start: 0, amp_end: 0 });
         }
-        // 5: Sawtooth Surge (锯齿冲击)
+        // 5: Sawtooth Surge (锯齿攀升)
         5 => {
-            let _ = steps.push(WaveStep { duration_ms: 1200, freq_start_hz: 30, freq_end_hz: 200, amp_start: 15, amp_end: 100 });
-            let _ = steps.push(WaveStep { duration_ms: 300, freq_start_hz: 30, freq_end_hz: 30, amp_start: 0, amp_end: 0 });
-        }
-        // 6: Massage (渐进按摩)
-        6 => {
-            let _ = steps.push(WaveStep { duration_ms: 1500, freq_start_hz: 15, freq_end_hz: 80, amp_start: 30, amp_end: 85 });
-            let _ = steps.push(WaveStep { duration_ms: 800, freq_start_hz: 80, freq_end_hz: 80, amp_start: 85, amp_end: 85 });
-            let _ = steps.push(WaveStep { duration_ms: 1500, freq_start_hz: 80, freq_end_hz: 15, amp_start: 85, amp_end: 30 });
+            let _ = steps.push(WaveStep { duration_ms: 1800, freq_start_hz: 15, freq_end_hz: 180, amp_start: 10, amp_end: 100 });
             let _ = steps.push(WaveStep { duration_ms: 400, freq_start_hz: 15, freq_end_hz: 15, amp_start: 0, amp_end: 0 });
+        }
+        // 6: Massage (揉捏按摩)
+        6 => {
+            let _ = steps.push(WaveStep { duration_ms: 1600, freq_start_hz: 25, freq_end_hz: 75, amp_start: 35, amp_end: 90 });
+            let _ = steps.push(WaveStep { duration_ms: 700, freq_start_hz: 75, freq_end_hz: 75, amp_start: 90, amp_end: 90 });
+            let _ = steps.push(WaveStep { duration_ms: 1600, freq_start_hz: 75, freq_end_hz: 25, amp_start: 90, amp_end: 35 });
+            let _ = steps.push(WaveStep { duration_ms: 350, freq_start_hz: 25, freq_end_hz: 25, amp_start: 0, amp_end: 0 });
+        }
+        // 7: Raindrops (雨滴连弹)
+        7 => {
+            let _ = steps.push(WaveStep { duration_ms: 90, freq_start_hz: 50, freq_end_hz: 50, amp_start: 65, amp_end: 65 });
+            let _ = steps.push(WaveStep { duration_ms: 140, freq_start_hz: 50, freq_end_hz: 50, amp_start: 0, amp_end: 0 });
+            let _ = steps.push(WaveStep { duration_ms: 70, freq_start_hz: 80, freq_end_hz: 80, amp_start: 85, amp_end: 85 });
+            let _ = steps.push(WaveStep { duration_ms: 90, freq_start_hz: 80, freq_end_hz: 80, amp_start: 0, amp_end: 0 });
+            let _ = steps.push(WaveStep { duration_ms: 120, freq_start_hz: 65, freq_end_hz: 65, amp_start: 100, amp_end: 100 });
+            let _ = steps.push(WaveStep { duration_ms: 280, freq_start_hz: 50, freq_end_hz: 50, amp_start: 0, amp_end: 0 });
+        }
+        // 8: Flutter (微颤酥麻)
+        8 => {
+            let _ = steps.push(WaveStep { duration_ms: 350, freq_start_hz: 90, freq_end_hz: 150, amp_start: 55, amp_end: 95 });
+            let _ = steps.push(WaveStep { duration_ms: 350, freq_start_hz: 150, freq_end_hz: 90, amp_start: 95, amp_end: 55 });
         }
         _ => return None,
     }
@@ -197,9 +266,18 @@ fn parse_wave_steps(spec: &str) -> Result<Vec<WaveStep, MAX_WAVE_STEPS>, ()> {
     Ok(steps)
 }
 
-fn calc_pwm_params(freq_mhz: u32, amp_pct: u8, master_pct: u8) -> (u16, u16) {
-    let eff_amp = ((amp_pct as u32) * (master_pct as u32) + 50) / 100;
-    if freq_mhz == 0 || eff_amp == 0 {
+fn strength_to_ticks(eff_pct: f32, energy_linear: bool) -> u32 {
+    if eff_pct <= 0.0 {
+        return 0;
+    }
+    let norm = (eff_pct / 100.0).clamp(0.0, 1.0);
+    let mapped = if energy_linear { sqrt_f32(norm) } else { norm };
+    ((mapped * (MAX_HIGH_TICKS as f32)) + 0.5) as u32
+}
+
+fn calc_pwm_params(freq_mhz: u32, amp_pct: u8, master_pct: u8, energy_linear: bool) -> (u16, u16) {
+    let eff_pct = (amp_pct as f32) * (master_pct as f32) / 100.0;
+    if freq_mhz == 0 || eff_pct <= 0.0 {
         return (499, 0); // 10 ms silent idle period, 0 us high
     }
 
@@ -208,8 +286,9 @@ fn calc_pwm_params(freq_mhz: u32, amp_pct: u8, master_pct: u8) -> (u16, u16) {
     let period = (period_ticks - 1) as u16;
 
     // Hard safety limits: <= 2000 us (100 ticks) AND <= 80% duty cycle
+    let raw_ticks = strength_to_ticks(eff_pct, energy_linear);
     let max_safe_ticks = ((period_ticks * 8) / 10).min(MAX_HIGH_TICKS as u32);
-    let high_ticks = (eff_amp.min(max_safe_ticks)) as u16;
+    let high_ticks = raw_ticks.min(max_safe_ticks) as u16;
     (period, high_ticks)
 }
 
@@ -286,7 +365,8 @@ async fn pwm_task(mcpwm_periph: MCPWM0<'static>, gp1: GPIO1<'static>) {
                         break;
                     }
                     let master = MASTER_POWER.load(Ordering::Relaxed);
-                    let (period, high_ticks) = calc_pwm_params(freq_mhz, 100, master);
+                    let energy_linear = ENERGY_LINEAR.load(Ordering::Relaxed);
+                    let (period, high_ticks) = calc_pwm_params(freq_mhz, 100, master, energy_linear);
                     apply_pwm(
                         &mut mcpwm.timer0,
                         &mut pwm_pin,
@@ -350,7 +430,7 @@ async fn pwm_task(mcpwm_periph: MCPWM0<'static>, gp1: GPIO1<'static>) {
                     let frac = (elapsed_ms as f32) / (dur_ms as f32);
                     let f0 = step.freq_start_hz as f32;
                     let f1 = step.freq_end_hz as f32;
-                    let freq = f0 + (f1 - f0) * frac;
+                    let freq = interp_freq_log(f0, f1, frac);
                     let freq_mhz = (freq * 1000.0 + 0.5) as u32;
 
                     let a0 = step.amp_start as f32;
@@ -358,7 +438,8 @@ async fn pwm_task(mcpwm_periph: MCPWM0<'static>, gp1: GPIO1<'static>) {
                     let amp = (a0 + (a1 - a0) * frac + 0.5) as u8;
 
                     let master = MASTER_POWER.load(Ordering::Relaxed);
-                    let (period, high_ticks) = calc_pwm_params(freq_mhz, amp, master);
+                    let energy_linear = ENERGY_LINEAR.load(Ordering::Relaxed);
+                    let (period, high_ticks) = calc_pwm_params(freq_mhz, amp, master, energy_linear);
 
                     apply_pwm(
                         &mut mcpwm.timer0,
@@ -584,6 +665,11 @@ async fn handle_command(line: &str, allow_dbg: bool, out: &mut String<160>) {
 
     if cmd.eq_ignore_ascii_case("STATUS") {
         let master = MASTER_POWER.load(Ordering::Relaxed);
+        let curve = if ENERGY_LINEAR.load(Ordering::Relaxed) {
+            "ENERGY"
+        } else {
+            "LINEAR"
+        };
         let st = STATE.lock().await;
         let mode_str = match st.mode {
             OutputMode::Off => "OFF",
@@ -592,9 +678,10 @@ async fn handle_command(line: &str, allow_dbg: bool, out: &mut String<160>) {
         };
         let _ = core::write!(
             out,
-            "STATUS mode={} power={}% freq={}.{:01}Hz pulse={}us step={}/{}\r\n",
+            "STATUS mode={} power={}% curve={} freq={}.{:01}Hz pulse={}us step={}/{}\r\n",
             mode_str,
             master,
+            curve,
             st.cur_freq_mhz / 1000,
             (st.cur_freq_mhz % 1000) / 100,
             st.cur_pulse_us,
@@ -604,13 +691,32 @@ async fn handle_command(line: &str, allow_dbg: bool, out: &mut String<160>) {
         return;
     }
 
+    // CURVE ENERGY | LINEAR
+    if let Some(rest) = strip_prefix_ci(cmd, "CURVE ") {
+        let mode = rest.trim();
+        if mode.eq_ignore_ascii_case("ENERGY") || mode.eq_ignore_ascii_case("SQRT") {
+            ENERGY_LINEAR.store(true, Ordering::Relaxed);
+            CONFIG_CHANGED.signal(());
+            let _ = out.push_str("OK CURVE ENERGY\r\n");
+        } else if mode.eq_ignore_ascii_case("LINEAR") || mode.eq_ignore_ascii_case("PULSE") {
+            ENERGY_LINEAR.store(false, Ordering::Relaxed);
+            CONFIG_CHANGED.signal(());
+            let _ = out.push_str("OK CURVE LINEAR\r\n");
+        } else {
+            let _ = out.push_str("ERR curve ENERGY|LINEAR\r\n");
+        }
+        return;
+    }
+
     // POWER <0..100> or P <0..100>
     if let Some(rest) = strip_prefix_ci(cmd, "POWER ").or_else(|| strip_prefix_ci(cmd, "P ")) {
         match rest.trim().parse::<u8>() {
             Ok(p) if p <= 100 => {
                 MASTER_POWER.store(p, Ordering::Relaxed);
                 CONFIG_CHANGED.signal(());
-                let _ = core::write!(out, "OK POWER {}% (max {}us)\r\n", p, (p as u32) * TICK_US);
+                let energy_linear = ENERGY_LINEAR.load(Ordering::Relaxed);
+                let max_us = strength_to_ticks(p as f32, energy_linear) * TICK_US;
+                let _ = core::write!(out, "OK POWER {}% (max {}us)\r\n", p, max_us);
             }
             _ => {
                 let _ = out.push_str("ERR power 0..100\r\n");
@@ -619,7 +725,7 @@ async fn handle_command(line: &str, allow_dbg: bool, out: &mut String<160>) {
         return;
     }
 
-    // PRESET <1..6>
+    // PRESET <1..8>
     if let Some(rest) = strip_prefix_ci(cmd, "PRESET ") {
         match rest.trim().parse::<u8>().ok().and_then(build_preset) {
             Some(steps) => {
@@ -637,7 +743,7 @@ async fn handle_command(line: &str, allow_dbg: bool, out: &mut String<160>) {
                 let _ = core::write!(out, "OK PRESET {} steps\r\n", n);
             }
             None => {
-                let _ = out.push_str("ERR preset 1..6\r\n");
+                let _ = out.push_str("ERR preset 1..8\r\n");
             }
         }
         return;
@@ -702,7 +808,8 @@ async fn handle_command(line: &str, allow_dbg: bool, out: &mut String<160>) {
                 WAVE_GEN.fetch_add(1, Ordering::AcqRel);
                 CONFIG_CHANGED.signal(());
                 let master = MASTER_POWER.load(Ordering::Relaxed);
-                let (_, high_ticks) = calc_pwm_params(freq_mhz, 100, master);
+                let energy_linear = ENERGY_LINEAR.load(Ordering::Relaxed);
+                let (_, high_ticks) = calc_pwm_params(freq_mhz, 100, master, energy_linear);
                 let _ = core::write!(
                     out,
                     "OK {}.{:01}Hz (power={}% pulse={}us)\r\n",

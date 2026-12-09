@@ -53,6 +53,13 @@ object FeelHelper {
         hz <= 140 -> "绵密揉捏"
         else -> "细密紧绷"
     }
+
+    fun strengthToGateUs(effPct: Double, energyLinear: Boolean): Int {
+        if (effPct <= 0.0) return 0
+        val norm = (effPct / 100.0).coerceIn(0.0, 1.0)
+        val mapped = if (energyLinear) kotlin.math.sqrt(norm) else norm
+        return (kotlin.math.round(mapped * 100.0).toInt()) * 20
+    }
 }
 
 object BuiltInWaveforms {
@@ -71,23 +78,23 @@ object BuiltInWaveforms {
         WaveformPreset(
             id = "builtin_tide",
             name = "潮汐海浪",
-            subtitle = "频率强度同步涌动",
+            subtitle = "对数变频海浪 · 12~110Hz",
             builtIn = true,
             steps = mutableListOf(
-                WaveStep(2000, 20, 120, 20, 100),
-                WaveStep(2000, 120, 20, 100, 20),
+                WaveStep(2200, 12, 110, 15, 100),
+                WaveStep(2200, 110, 12, 100, 15),
             ),
         ),
         WaveformPreset(
             id = "builtin_heartbeat",
             name = "心跳双击",
-            subtitle = "咚-咚 节奏停顿 · 40Hz",
+            subtitle = "咚-咚 轻重双击 · 35Hz",
             builtIn = true,
             steps = mutableListOf(
-                WaveStep(120, 40, 40, 85, 85),
-                WaveStep(120, 40, 40, 0, 0),
-                WaveStep(160, 40, 40, 100, 100),
-                WaveStep(600, 40, 40, 0, 0),
+                WaveStep(110, 35, 35, 75, 75),
+                WaveStep(120, 35, 35, 0, 0),
+                WaveStep(150, 35, 35, 100, 100),
+                WaveStep(620, 35, 35, 0, 0),
             ),
         ),
         WaveformPreset(
@@ -96,32 +103,56 @@ object BuiltInWaveforms {
             subtitle = "由慢到快三档拍打",
             builtIn = true,
             steps = mutableListOf(
-                WaveStep(1000, 4, 4, 90, 90),
+                WaveStep(1000, 4, 4, 85, 85),
                 WaveStep(1000, 12, 12, 90, 90),
-                WaveStep(1000, 30, 30, 95, 95),
-                WaveStep(400, 10, 10, 0, 0),
+                WaveStep(1000, 28, 28, 95, 95),
+                WaveStep(450, 10, 10, 0, 0),
             ),
         ),
         WaveformPreset(
             id = "builtin_sawtooth",
-            name = "锯齿冲击",
-            subtitle = "持续加速攀升骤停",
+            name = "锯齿攀升",
+            subtitle = "缓慢蓄力加速骤停",
             builtIn = true,
             steps = mutableListOf(
-                WaveStep(1200, 30, 200, 15, 100),
-                WaveStep(300, 30, 30, 0, 0),
+                WaveStep(1800, 15, 180, 10, 100),
+                WaveStep(400, 15, 15, 0, 0),
             ),
         ),
         WaveformPreset(
             id = "builtin_massage",
-            name = "渐进按摩",
-            subtitle = "舒缓推拿揉捏循环",
+            name = "揉捏按摩",
+            subtitle = "中频绵密推拿舒缓",
             builtIn = true,
             steps = mutableListOf(
-                WaveStep(1500, 15, 80, 30, 85),
-                WaveStep(800, 80, 80, 85, 85),
-                WaveStep(1500, 80, 15, 85, 30),
-                WaveStep(400, 15, 15, 0, 0),
+                WaveStep(1600, 25, 75, 35, 90),
+                WaveStep(700, 75, 75, 90, 90),
+                WaveStep(1600, 75, 25, 90, 35),
+                WaveStep(350, 25, 25, 0, 0),
+            ),
+        ),
+        WaveformPreset(
+            id = "builtin_raindrops",
+            name = "雨滴连弹",
+            subtitle = "轻快错落短促点射",
+            builtIn = true,
+            steps = mutableListOf(
+                WaveStep(90, 50, 50, 65, 65),
+                WaveStep(140, 50, 50, 0, 0),
+                WaveStep(70, 80, 80, 85, 85),
+                WaveStep(90, 80, 80, 0, 0),
+                WaveStep(120, 65, 65, 100, 100),
+                WaveStep(280, 50, 50, 0, 0),
+            ),
+        ),
+        WaveformPreset(
+            id = "builtin_flutter",
+            name = "微颤酥麻",
+            subtitle = "高频细腻抖动 · 90~150Hz",
+            builtIn = true,
+            steps = mutableListOf(
+                WaveStep(350, 90, 150, 55, 95),
+                WaveStep(350, 150, 90, 95, 55),
             ),
         ),
     )

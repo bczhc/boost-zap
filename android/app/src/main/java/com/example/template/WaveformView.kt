@@ -18,7 +18,8 @@ class WaveformView @JvmOverloads constructor(
 ) : View(context, attrs, defStyleAttr) {
 
     private var steps: List<WaveStep> = emptyList()
-    private var masterPower: Int = 50
+    private var masterPower: Int = 40
+    private var energyLinear: Boolean = true
     private var playheadFraction: Float = -1f
 
     private val density = resources.displayMetrics.density
@@ -86,8 +87,9 @@ class WaveformView @JvmOverloads constructor(
         invalidate()
     }
 
-    fun setMasterPower(power: Int) {
+    fun setMasterPower(power: Int, isEnergyLinear: Boolean = energyLinear) {
         masterPower = power.coerceIn(0, 100)
+        energyLinear = isEnergyLinear
         invalidate()
     }
 
@@ -192,7 +194,21 @@ class WaveformView @JvmOverloads constructor(
             rawFillPath.lineTo(x1, rawY1)
             effFillPath.lineTo(x1, effY1)
             effLinePath.lineTo(x1, effY1)
-            freqLinePath.lineTo(x1, freqY1)
+            if (s.freqStartHz != s.freqEndHz) {
+                // Draw smooth logarithmic frequency sweep curve
+                val subSteps = 12
+                val f0 = s.freqStartHz.toDouble()
+                val ratio = s.freqEndHz.toDouble() / f0
+                for (k in 1..subSteps) {
+                    val frac = k.toDouble() / subSteps
+                    val xk = x0 + (x1 - x0) * frac.toFloat()
+                    val fk = (f0 * Math.pow(ratio, frac)).toFloat()
+                    val yk = bottomY - (fk / maxFreq) * plotH
+                    freqLinePath.lineTo(xk, yk)
+                }
+            } else {
+                freqLinePath.lineTo(x1, freqY1)
+            }
 
             curMs += s.durationMs
         }
@@ -209,8 +225,9 @@ class WaveformView @JvmOverloads constructor(
         canvas.drawPath(effLinePath, effAmpStrokePaint)
 
         val totalSec = totalMs / 1000f
+        val maxUs = FeelHelper.strengthToGateUs(masterPower.toDouble(), energyLinear)
         canvas.drawText(
-            String.format("周期 %.2fs  ·  最高 %.0fHz  ·  上限 %d%% (%dμs)", totalSec, maxFreq, masterPower, masterPower * 20),
+            String.format("周期 %.2fs  ·  最高 %.0fHz  ·  上限 %d%% (%dμs)", totalSec, maxFreq, masterPower, maxUs),
             padL,
             h - 7f * density,
             labelPaint,

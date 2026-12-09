@@ -113,28 +113,50 @@
                             android:layout_weight="1"
                             android:orientation="vertical">
 
-                            <TextView
+                            <LinearLayout
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
-                                android:text="总强度上限"
-                                android:textColor="@color/text_primary"
-                                android:textSize="15sp"
-                                android:textStyle="bold" />
+                                android:orientation="horizontal"
+                                android:gravity="center_vertical">
+
+                                <TextView
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:text="总强度上限"
+                                    android:textColor="@color/text_primary"
+                                    android:textSize="15sp"
+                                    android:textStyle="bold" />
+
+                                <com.google.android.material.button.MaterialButton
+                                    android:id="@+id/curveToggleButton"
+                                    style="@style/Widget.Material3.Button.OutlinedButton"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="28dp"
+                                    android:minHeight="0dp"
+                                    android:minWidth="0dp"
+                                    android:paddingHorizontal="8dp"
+                                    android:layout_marginStart="8dp"
+                                    android:text="能量线性 √E"
+                                    android:textSize="11sp"
+                                    app:cornerRadius="14dp"
+                                    app:strokeColor="@color/accent_cyan" />
+                            </LinearLayout>
 
                             <TextView
                                 android:id="@+id/powerDetailText"
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
-                                android:text="Gate 充能上限 1000 μs · 相对能量 25%"
+                                android:text="能量 40% · Gate 充能上限 1260 μs"
                                 android:textColor="@color/text_secondary"
-                                android:textSize="12sp" />
+                                android:textSize="12sp"
+                                android:paddingTop="2dp" />
                         </LinearLayout>
 
                         <TextView
                             android:id="@+id/powerBigText"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:text="50%"
+                            android:text="40%"
                             android:textColor="@color/accent_cyan"
                             android:textSize="30sp"
                             android:textStyle="bold" />
@@ -147,7 +169,7 @@
                         android:valueFrom="0"
                         android:valueTo="100"
                         android:stepSize="1"
-                        android:value="50" />
+                        android:value="40" />
 
                     <LinearLayout
                         android:layout_width="match_parent"
