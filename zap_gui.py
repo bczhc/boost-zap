@@ -219,7 +219,7 @@ class ZapGui:
 
     def _update_period_label(self, freq: float):
         if freq <= 0:
-            self.period_var.set("输出已停止 (GPIO1 = 低电平)")
+            self.period_var.set("输出已停止 (GPIO14 = 低电平)")
             return
         period_ms = 1000.0 / freq
         low_ms = max(0.0, period_ms - 2.0)

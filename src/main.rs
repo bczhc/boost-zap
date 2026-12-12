@@ -17,7 +17,7 @@ use esp_hal::clock::CpuClock;
 use esp_hal::mcpwm::operator::{PwmActions, PwmPinConfig, UpdateAction};
 use esp_hal::mcpwm::timer::{CounterDirection, PeriodUpdatingMethod, PwmWorkingMode};
 use esp_hal::mcpwm::{McPwm, PeripheralClockConfig};
-use esp_hal::peripherals::{GPIO1, MCPWM0, PCR};
+use esp_hal::peripherals::{GPIO14, MCPWM0, PCR};
 use esp_hal::rng::Rng;
 use esp_hal::timer::timg::TimerGroup;
 use esp_hal::usb::usb_serial_jtag::UsbSerialJtag;
@@ -44,7 +44,7 @@ const BEACON_PORT: u16 = 4211;
 /// - High-res band (>= 8 Hz): PCR pwm_div_num = 31 (div 32) -> 500 kHz = 2 us/tick! (min 7.63 Hz)
 ///   Gives 100 smooth hardware steps even when MAX_PULSE_US = 200 us!
 /// - Low-freq band (< 8 Hz):  PCR pwm_div_num = 255 (div 256) -> 62.5 kHz = 16 us/tick! (min 0.96 Hz)
-/// Switching bands ONLY happens while timer is stopped (GPIO1 guaranteed LOW).
+/// Switching bands ONLY happens while timer is stopped (GPIO14 guaranteed LOW).
 const TIMER_PRESCALER: u8 = 9;
 const PCR_DIV_HIRES: u8 = 31; // 2 us/tick (500 kHz)
 const PCR_DIV_LOWFREQ: u8 = 255; // 16 us/tick (62.5 kHz)
@@ -334,10 +334,10 @@ async fn stop_pwm_safely(
     }
 }
 
-/// Hardware MCPWM engine: drives GPIO1 with exact hardware pulse widths (0..=MAX_PULSE_US)
+/// Hardware MCPWM engine: drives GPIO14 with exact hardware pulse widths (0..=MAX_PULSE_US)
 /// and runs programmable multi-segment Coyote-style waveforms with zero Wi-Fi jitter.
 #[embassy_executor::task]
-async fn pwm_task(mcpwm_periph: MCPWM0<'static>, gp1: GPIO1<'static>) {
+async fn pwm_task(mcpwm_periph: MCPWM0<'static>, gp14: GPIO14<'static>) {
     let clock_cfg = PeripheralClockConfig::with_prescaler(0);
     let mut mcpwm = McPwm::new(mcpwm_periph, clock_cfg);
     unsafe {
@@ -351,7 +351,7 @@ async fn pwm_task(mcpwm_periph: MCPWM0<'static>, gp1: GPIO1<'static>) {
     mcpwm.operator0.set_timer(&mcpwm.timer0);
     let mut pwm_pin = mcpwm
         .operator0
-        .with_pin_a(gp1, PwmPinConfig::UP_ACTIVE_HIGH);
+        .with_pin_a(gp14, PwmPinConfig::UP_ACTIVE_HIGH);
     pwm_pin.set_actions(SILENT_ACTIONS);
     pwm_pin.set_timestamp(0);
 
@@ -911,7 +911,7 @@ async fn main(spawner: Spawner) {
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
 
-    spawner.spawn(pwm_task(peripherals.MCPWM0, peripherals.GPIO1).unwrap());
+    spawner.spawn(pwm_task(peripherals.MCPWM0, peripherals.GPIO14).unwrap());
 
     let usb_serial = UsbSerialJtag::new(peripherals.USB_DEVICE).into_async();
     spawner.spawn(usb_serial_task(usb_serial).unwrap());
