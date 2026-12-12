@@ -416,7 +416,7 @@ object BuiltInWaveforms {
         WaveformPreset(
             id = "builtin_sos",
             name = "摩斯 SOS",
-            subtitle = "···---··· 连续求救电码",
+            subtitle = "点按播放 · 长按输入电码",
             category = CAT_RHYTHM,
             builtIn = true,
             steps = mutableListOf(
@@ -496,6 +496,7 @@ object WaveformStore {
     private const val PREF_NAME = "boost_zap_waveforms"
     private const val KEY_CUSTOM = "custom_presets_json"
     private const val KEY_MAX_PULSE_US = "max_pulse_us"
+    private const val KEY_MORSE_WPM = "morse_wpm"
 
     fun loadMaxPulseUs(context: Context): Int {
         val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -506,6 +507,18 @@ object WaveformStore {
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .edit()
             .putInt(KEY_MAX_PULSE_US, us.coerceIn(20, 2000))
+            .apply()
+    }
+
+    fun loadMorseWpm(context: Context): Int {
+        val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        return prefs.getInt(KEY_MORSE_WPM, 20).coerceIn(5, 60)
+    }
+
+    fun saveMorseWpm(context: Context, wpm: Int) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_MORSE_WPM, wpm.coerceIn(5, 60))
             .apply()
     }
 

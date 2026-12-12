@@ -26,6 +26,7 @@ use esp_radio::wifi::{
     sta::StationConfig,
 };
 use heapless::{String, Vec};
+use keyer_lib::player::{KeyEvent, Player, State as PlayerState};
 use static_cell::StaticCell;
 
 #[panic_handler]
@@ -53,6 +54,17 @@ const MIN_MAX_PULSE_US: u16 = 20;
 const MAX_FREQ_HZ: u16 = 400;
 const MAX_WAVE_STEPS: usize = 32;
 const WAVE_UPDATE_MS: u64 = 5; // 200 Hz silky-smooth envelope & frequency interpolation
+
+/// Morse keying carrier bursts at 60 Hz.
+const MORSE_FREQ_MHZ: u32 = 60_000;
+const MORSE_MIN_WPM: u8 = 5;
+const MORSE_MAX_WPM: u8 = 60;
+/// Max user text (ASCII bytes) accepted by the `MORSE` command.
+const MORSE_MAX_TEXT: usize = 120;
+/// Encoded `.`/`-`/` `/`/` buffer capacity.
+const MORSE_CODE_CAP: usize = 1024;
+/// `keyer-lib::player::Player` queue holds 128 elements; leave headroom.
+const MORSE_MAX_CHUNK_ELEMS: usize = 120;
 
 const ACTIVE_ACTIONS: PwmActions<true> = PwmActions::empty()
     .on_up_counting_timer_equals_zero(UpdateAction::SetHigh)
@@ -83,6 +95,9 @@ enum OutputMode {
         steps: Vec<WaveStep, MAX_WAVE_STEPS>,
         looping: bool,
     },
+    Morse {
+        code: String<MORSE_CODE_CAP>,
+    },
 }
 
 struct SharedState {
@@ -109,6 +124,8 @@ impl SharedState {
 static MASTER_POWER: AtomicU8 = AtomicU8::new(1);
 /// Configurable maximum Gate charging pulse width in microseconds (20..=2000 us). Defaults to 200 us.
 static MAX_PULSE_US: AtomicU16 = AtomicU16::new(200);
+/// Morse keying speed in WPM (5..=60). Defaults to 20.
+static MORSE_WPM: AtomicU8 = AtomicU8::new(20);
 /// True = perceptual energy-linear mapping (pulse_us ∝ sqrt(strength)), False = raw linear pulse_us.
 static ENERGY_LINEAR: AtomicBool = AtomicBool::new(true);
 /// Monotonic generation counter incremented on every mode/waveform switch (never by POWER/CURVE).
@@ -267,6 +284,110 @@ fn parse_wave_steps(spec: &str) -> Result<Vec<WaveStep, MAX_WAVE_STEPS>, ()> {
         return Err(());
     }
     Ok(steps)
+}
+
+/// Maps one ASCII character to its International Morse Code symbols.
+/// `/` is reserved as a word separator and is not mapped here.
+fn morse_for_ascii(byte: u8) -> Option<&'static str> {
+    Some(match byte.to_ascii_uppercase() {
+        b'A' => ".-",
+        b'B' => "-...",
+        b'C' => "-.-.",
+        b'D' => "-..",
+        b'E' => ".",
+        b'F' => "..-.",
+        b'G' => "--.",
+        b'H' => "....",
+        b'I' => "..",
+        b'J' => ".---",
+        b'K' => "-.-",
+        b'L' => ".-..",
+        b'M' => "--",
+        b'N' => "-.",
+        b'O' => "---",
+        b'P' => ".--.",
+        b'Q' => "--.-",
+        b'R' => ".-.",
+        b'S' => "...",
+        b'T' => "-",
+        b'U' => "..-",
+        b'V' => "...-",
+        b'W' => ".--",
+        b'X' => "-..-",
+        b'Y' => "-.--",
+        b'Z' => "--..",
+        b'0' => "-----",
+        b'1' => ".----",
+        b'2' => "..---",
+        b'3' => "...--",
+        b'4' => "....-",
+        b'5' => ".....",
+        b'6' => "-....",
+        b'7' => "--...",
+        b'8' => "---..",
+        b'9' => "----.",
+        b'.' => ".-.-.-",
+        b',' => "--..--",
+        b'?' => "..--..",
+        b'\'' => ".----.",
+        b'!' => "-.-.--",
+        b'(' => "-.--.",
+        b')' => "-.--.-",
+        b'&' => ".-...",
+        b':' => "---...",
+        b';' => "-.-.-.",
+        b'=' => "-...-",
+        b'+' => ".-.-.",
+        b'-' => "-....-",
+        b'_' => "..--.-",
+        b'"' => ".-..-.",
+        b'$' => "...-..-",
+        b'@' => ".--.-.",
+        _ => return None,
+    })
+}
+
+/// Converts plain text to the `.`/`-` code accepted by `keyer_lib::player::Player`.
+/// Letters are separated by `' '` (3 units) and words by `'/'` (7 units).
+/// Characters without a Morse representation are ignored.
+fn text_to_morse(text: &str) -> Option<String<MORSE_CODE_CAP>> {
+    let mut code = String::<MORSE_CODE_CAP>::new();
+    let mut pending_gap: Option<char> = None;
+    for byte in text.bytes() {
+        if byte == b' ' || byte == b'\t' || byte == b'/' {
+            pending_gap = Some('/');
+            continue;
+        }
+        let Some(tokens) = morse_for_ascii(byte) else {
+            continue;
+        };
+        if !code.is_empty() {
+            code.push(pending_gap.take().unwrap_or(' ')).ok()?;
+        }
+        code.push_str(tokens).ok()?;
+        pending_gap = Some(' ');
+    }
+    if code.is_empty() { None } else { Some(code) }
+}
+
+/// Chooses the end of the next player chunk. A chunk must never end with a
+/// separator (the player would stall in a spacing state), so the cut is always
+/// placed right after a letter's last `.`/`-`.
+fn next_morse_chunk_end(code: &[u8], start: usize) -> usize {
+    let mut count = 0usize;
+    let mut i = start;
+    let mut last_letter_end = start;
+    while i < code.len() && count < MORSE_MAX_CHUNK_ELEMS {
+        let byte = code[i];
+        count += 1;
+        i += 1;
+        if (byte == b'.' || byte == b'-')
+            && (i == code.len() || code[i] == b' ' || code[i] == b'/')
+        {
+            last_letter_end = i;
+        }
+    }
+    if last_letter_end > start { last_letter_end } else { i }
 }
 
 fn strength_to_pulse_us(eff_pct: f32, max_pulse_us: u16, energy_linear: bool) -> u32 {
@@ -503,6 +624,110 @@ async fn pwm_task(mcpwm_periph: MCPWM0<'static>, gp14: GPIO14<'static>) {
                     }
                 }
             }
+            OutputMode::Morse { code } => {
+                stop_pwm_safely(&mut mcpwm.timer0, &mut pwm_pin, &mut timer_running).await;
+
+                let mut player = Player::new(MORSE_WPM.load(Ordering::Relaxed) as f64);
+                let mut pos: usize = 0;
+                let mut chunk_active = false;
+                let mut finished = false;
+
+                {
+                    let mut st = STATE.lock().await;
+                    st.cur_freq_mhz = MORSE_FREQ_MHZ;
+                    st.cur_pulse_us = strength_to_pulse_us(
+                        MASTER_POWER.load(Ordering::Relaxed) as f32,
+                        MAX_PULSE_US.load(Ordering::Relaxed),
+                        ENERGY_LINEAR.load(Ordering::Relaxed),
+                    ) as u16;
+                    st.cur_step = 0;
+                    st.total_steps = 0;
+                }
+
+                'morse: loop {
+                    if WAVE_GEN.load(Ordering::Acquire) != my_gen {
+                        break 'morse;
+                    }
+
+                    // The player's queue is fixed-size and drained as it plays, so feed
+                    // the message in letter-aligned chunks whenever it goes idle.
+                    if !chunk_active {
+                        if pos >= code.len() {
+                            finished = true;
+                            break 'morse;
+                        }
+                        let end = next_morse_chunk_end(code.as_bytes(), pos);
+                        if end <= pos {
+                            finished = true;
+                            break 'morse;
+                        }
+                        player.set_code(&code[pos..end]);
+                        pos = end;
+                        chunk_active = true;
+                    }
+
+                    let now = Instant::now().as_micros();
+                    if let Some(event) = player.tick(now) {
+                        match event {
+                            KeyEvent::On => {
+                                let master = MASTER_POWER.load(Ordering::Relaxed);
+                                let max_us = MAX_PULSE_US.load(Ordering::Relaxed);
+                                let energy_linear = ENERGY_LINEAR.load(Ordering::Relaxed);
+                                let (pcr_div, period, high_ticks, actual_us) = calc_pwm_params(
+                                    MORSE_FREQ_MHZ,
+                                    100,
+                                    master,
+                                    max_us,
+                                    energy_linear,
+                                );
+                                apply_pwm(
+                                    &mut mcpwm.timer0,
+                                    &mut pwm_pin,
+                                    &clock_cfg,
+                                    pcr_div,
+                                    period,
+                                    high_ticks,
+                                    &mut timer_running,
+                                    &mut cur_pcr_div,
+                                )
+                                .await;
+                                {
+                                    let mut st = STATE.lock().await;
+                                    st.cur_freq_mhz = MORSE_FREQ_MHZ;
+                                    st.cur_pulse_us = actual_us;
+                                }
+                            }
+                            KeyEvent::Off => {
+                                stop_pwm_safely(
+                                    &mut mcpwm.timer0,
+                                    &mut pwm_pin,
+                                    &mut timer_running,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+
+                    if matches!(player.state(), PlayerState::Idle) {
+                        chunk_active = false;
+                    }
+
+                    // 1 ms polling keeps 60 WPM (20 ms unit) timing tight.
+                    Timer::after_millis(1).await;
+                }
+
+                stop_pwm_safely(&mut mcpwm.timer0, &mut pwm_pin, &mut timer_running).await;
+                if finished {
+                    let mut st = STATE.lock().await;
+                    if WAVE_GEN.load(Ordering::Acquire) == my_gen {
+                        st.mode = OutputMode::Off;
+                        st.cur_freq_mhz = 0;
+                        st.cur_pulse_us = 0;
+                        st.cur_step = 0;
+                        st.total_steps = 0;
+                    }
+                }
+            }
         }
     }
 }
@@ -718,11 +943,13 @@ async fn handle_command(line: &str, allow_dbg: bool, out: &mut String<160>) {
             OutputMode::Off => "OFF",
             OutputMode::Constant { .. } => "CONST",
             OutputMode::Waveform { .. } => "WAVE",
+            OutputMode::Morse { .. } => "MORSE",
         };
         let _ = core::write!(
             out,
-            "STATUS mode={} power={}% max={}us curve={} freq={}.{:01}Hz pulse={}us step={}/{}\r\n",
+            "STATUS mode={} wpm={} power={}% max={}us curve={} freq={}.{:01}Hz pulse={}us step={}/{}\r\n",
             mode_str,
+            MORSE_WPM.load(Ordering::Relaxed),
             master,
             max_us,
             curve,
@@ -732,6 +959,54 @@ async fn handle_command(line: &str, allow_dbg: bool, out: &mut String<160>) {
             st.cur_step,
             st.total_steps
         );
+        return;
+    }
+
+    // WPM <5..60> — set Morse keying speed (applies to the next MORSE message)
+    if let Some(rest) = strip_prefix_ci(cmd, "WPM ") {
+        match rest.trim().parse::<u8>() {
+            Ok(w) if (MORSE_MIN_WPM..=MORSE_MAX_WPM).contains(&w) => {
+                MORSE_WPM.store(w, Ordering::Relaxed);
+                let _ = core::write!(out, "OK WPM {}\r\n", w);
+            }
+            _ => {
+                let _ = core::write!(
+                    out,
+                    "ERR wpm {}..{}\r\n",
+                    MORSE_MIN_WPM,
+                    MORSE_MAX_WPM
+                );
+            }
+        }
+        return;
+    }
+
+    // MORSE <text> — key arbitrary ASCII text as International Morse Code (60 Hz carrier)
+    if let Some(rest) = strip_prefix_ci(cmd, "MORSE ") {
+        let text = rest.trim();
+        if text.is_empty() || text.len() > MORSE_MAX_TEXT {
+            let _ = core::write!(out, "ERR morse text 1..={} chars\r\n", MORSE_MAX_TEXT);
+            return;
+        }
+        match text_to_morse(text) {
+            Some(code) => {
+                let letters = text
+                    .bytes()
+                    .filter(|b| !b.is_ascii_whitespace() && *b != b'/')
+                    .count();
+                {
+                    let mut st = STATE.lock().await;
+                    st.mode = OutputMode::Morse { code };
+                    st.cur_step = 0;
+                }
+                WAVE_GEN.fetch_add(1, Ordering::AcqRel);
+                CONFIG_CHANGED.signal(());
+                let _ = core::write!(out, "OK MORSE {} chars\r\n", letters);
+            }
+            None => {
+                let _ = out.push_str("ERR morse no encodable text\r\n");
+            }
+        }
         return;
     }
 
@@ -977,15 +1252,17 @@ async fn main(spawner: Spawner) {
                         OutputMode::Off => "OFF",
                         OutputMode::Constant { .. } => "CONST",
                         OutputMode::Waveform { .. } => "WAVE",
+                        OutputMode::Morse { .. } => "MORSE",
                     };
                     let _ = core::write!(
                         beacon,
-                        "BOOSTZAP {} P={} F={}.{:01}Hz {}us\n",
+                        "BOOSTZAP {} P={} F={}.{:01}Hz {}us W={}\n",
                         mode_str,
                         master,
                         st.cur_freq_mhz / 1000,
                         (st.cur_freq_mhz % 1000) / 100,
-                        st.cur_pulse_us
+                        st.cur_pulse_us,
+                        MORSE_WPM.load(Ordering::Relaxed)
                     );
                     let _ = socket.send_to(beacon.as_bytes(), beacon_ep).await;
                 }

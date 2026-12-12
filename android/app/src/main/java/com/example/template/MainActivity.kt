@@ -1,6 +1,7 @@
 package com.example.template
 
 import android.app.AlertDialog
+import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.os.Bundle
@@ -581,6 +582,25 @@ class MainActivity : AppCompatActivity() {
                 isClickable = true
                 isFocusable = true
                 setOnClickListener { loadPresetIntoEditor(preset, autoPlay = true) }
+                if (preset.id == "builtin_sos") {
+                    setOnLongClickListener {
+                        val ip = deviceIp
+                        if (ip == null) {
+                            Toast.makeText(
+                                this@MainActivity,
+                                "正在扫描设备，请稍后再长按",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                            discoverDevice()
+                        } else {
+                            startActivity(
+                                Intent(this@MainActivity, MorseActivity::class.java)
+                                    .putExtra(MorseActivity.EXTRA_DEVICE_IP, ip)
+                            )
+                        }
+                        true
+                    }
+                }
                 if (!preset.builtIn) {
                     setOnLongClickListener {
                         AlertDialog.Builder(this@MainActivity)
@@ -950,6 +970,9 @@ class MainActivity : AppCompatActivity() {
 
 3. 可编程波形怎么玩？
    就像搭积木，在「波形编排」里把「渐强」「渐弱」「停顿」「变频」几段拼起来，波形决定形状，顶部的「总强度上限」随时安全缩放整体输出。
+
+4. 摩斯电码怎么发？
+   在波形库长按「摩斯 SOS」进入输入页，输入英文/数字/符号、拖动滑块选择 5~60 WPM，点「发送电码」；点「停止输出」立即中断，离开页面也会自动停止。
         """.trimIndent()
 
         AlertDialog.Builder(this)

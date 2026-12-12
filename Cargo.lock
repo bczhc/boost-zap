@@ -83,6 +83,7 @@ dependencies = [
  "esp-radio",
  "esp-rtos",
  "heapless 0.9.3",
+ "keyer-lib",
  "static_cell",
 ]
 
@@ -1233,6 +1234,14 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "keyer-lib"
+version = "0.1.0"
+source = "git+https://github.com/bczhc/cw-keyer#3108ad995286f9c9764daf8723a363fdc6e47499"
+dependencies = [
+ "heapless 0.8.0",
 ]
 
 [[package]]
