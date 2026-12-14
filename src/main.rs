@@ -49,7 +49,7 @@ const BEACON_PORT: u16 = 4211;
 const TIMER_PRESCALER: u8 = 9;
 const PCR_DIV_HIRES: u8 = 31; // 2 us/tick (500 kHz)
 const PCR_DIV_LOWFREQ: u8 = 255; // 16 us/tick (62.5 kHz)
-const HARD_MAX_PULSE_US: u16 = 2000; // Hard inductor saturation limit (2.0 ms)
+const HARD_MAX_PULSE_US: u16 = 1000; // Hard inductor saturation limit (1.0 ms)
 const MIN_MAX_PULSE_US: u16 = 20;
 const MAX_FREQ_HZ: u16 = 400;
 const MAX_WAVE_STEPS: usize = 32;
@@ -120,7 +120,7 @@ impl SharedState {
 
 /// Global master intensity scale (0..=100%). Defaults to 1% on boot for safety.
 static MASTER_POWER: AtomicU8 = AtomicU8::new(1);
-/// Configurable maximum Gate charging pulse width in microseconds (20..=2000 us). Defaults to 200 us.
+/// Configurable maximum Gate charging pulse width in microseconds (20..=1000 us). Defaults to 200 us.
 static MAX_PULSE_US: AtomicU16 = AtomicU16::new(200);
 /// Morse keying speed in WPM (5..=60). Defaults to 20.
 static MORSE_WPM: AtomicU8 = AtomicU8::new(20);
@@ -432,7 +432,7 @@ fn calc_pwm_params(
         raw_ticks = 1;
     }
 
-    // Hard safety limits: <= 2000 us AND <= 80% duty cycle
+    // Hard safety limits: <= 1000 us AND <= 80% duty cycle
     let max_safe_ticks = ((period_ticks * 8) / 10).min((HARD_MAX_PULSE_US as u32) / tick_us);
     let high_ticks = raw_ticks.min(max_safe_ticks) as u16;
     let actual_us = (high_ticks as u32 * tick_us) as u16;
@@ -445,7 +445,7 @@ async fn stop_pwm_safely(
     timer_running: &mut bool,
 ) {
     if *timer_running {
-        // Keep UTEA=SetLow active so any in-progress <=2ms pulse finishes cleanly,
+        // Keep UTEA=SetLow active so any in-progress <=1ms pulse finishes cleanly,
         // while UTEZ=SetLow prevents any new pulse from starting.
         pwm_pin.set_actions(SILENT_ACTIONS);
         pwm_pin.set_timestamp(0);
@@ -1059,7 +1059,7 @@ async fn handle_command(line: &str, allow_dbg: bool, out: &mut String<160>) {
         return;
     }
 
-    // MAXPULSE <20..2000> or MAX <20..2000>
+    // MAXPULSE <20..1000> or MAX <20..1000>
     if let Some(rest) = strip_prefix_ci(cmd, "MAXPULSE ").or_else(|| strip_prefix_ci(cmd, "MAX ")) {
         match rest.trim().parse::<u16>() {
             Ok(us) if (MIN_MAX_PULSE_US..=HARD_MAX_PULSE_US).contains(&us) => {

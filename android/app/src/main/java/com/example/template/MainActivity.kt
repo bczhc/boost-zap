@@ -370,7 +370,7 @@ class MainActivity : AppCompatActivity() {
         var selectedUs = maxPulseUs
 
         val descTv = TextView(this).apply {
-            text = "设置 100% 总强度对应的最大 Gate 充能脉宽（硬件安全上限 2000 μs）。\n若 200 μs 已足够强，设为 200 μs 可让 0~100% 滑条全程细腻调节（8~400Hz 精度 2 μs）。"
+            text = "设置 100% 总强度对应的最大 Gate 充能脉宽（硬件安全上限 1000 μs）。\n若 200 μs 已足够强，设为 200 μs 可让 0~100% 滑条全程细腻调节（8~400Hz 精度 2 μs）。"
             setTextColor(Color.parseColor("#9CA3AF"))
             textSize = 12.5f
             setPadding(0, 0, 0, dp(10))
@@ -384,12 +384,12 @@ class MainActivity : AppCompatActivity() {
         }
         val slider = Slider(this).apply {
             valueFrom = 20f
-            valueTo = 2000f
+            valueTo = 1000f
             stepSize = 10f
-            value = ((selectedUs / 10) * 10).coerceIn(20, 2000).toFloat()
+            value = ((selectedUs / 10) * 10).coerceIn(20, 1000).toFloat()
         }
         val customEt = EditText(this).apply {
-            hint = "或精确输入 20 ~ 2000 (μs)"
+            hint = "或精确输入 20 ~ 1000 (μs)"
             inputType = android.text.InputType.TYPE_CLASS_NUMBER
             setText(selectedUs.toString())
         }
@@ -410,7 +410,7 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, 0, 0, dp(8))
         }
-        val quickVals = listOf(100, 150, 200, 300, 500, 1000, 2000)
+        val quickVals = listOf(100, 150, 200, 300, 500, 800, 1000)
         for ((idx, qv) in quickVals.withIndex()) {
             val qBtn = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
                 text = "${qv}μs"
@@ -447,7 +447,7 @@ class MainActivity : AppCompatActivity() {
             .setTitle("满档 Gate 脉宽上限设置")
             .setView(scroll)
             .setPositiveButton("应用并保存") { _, _ ->
-                val finalUs = (customEt.text.toString().trim().toIntOrNull() ?: selectedUs).coerceIn(20, 2000)
+                val finalUs = (customEt.text.toString().trim().toIntOrNull() ?: selectedUs).coerceIn(20, 1000)
                 maxPulseUs = finalUs
                 WaveformStore.saveMaxPulseUs(this, finalUs)
                 updatePowerUi(masterPower)
@@ -1019,8 +1019,8 @@ class MainActivity : AppCompatActivity() {
     private fun showBeginnerGuideDialog() {
         val msg = """
 1. 强度 / 充能脉宽 (μs) 是什么？
-   指的是单片机 IO 拉高 MOS 管栅极（给初级电感充能）的时间，范围 0 ~ 2000 μs（2ms 为安全上限）。
-   充能结束后关断瞬间产生反激高压尖峰，单次能量与充能时间的平方成正比（E ∝ t²）：例如 50% (1000μs) 的能量约是 100% (2000μs) 的 1/4。
+   指的是单片机 IO 拉高 MOS 管栅极（给初级电感充能）的时间，范围 0 ~ 1000 μs（1ms 为安全上限）。
+   充能结束后关断瞬间产生反激高压尖峰，单次能量与充能时间的平方成正比（E ∝ t²）：例如 50% (500μs) 的能量约是 100% (1000μs) 的 1/4。
 
 2. 频率 (Hz) 决定体感节奏：
    • 1 ~ 15 Hz：慢速敲击 / 拍打感

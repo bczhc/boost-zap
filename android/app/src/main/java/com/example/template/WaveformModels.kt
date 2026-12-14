@@ -59,7 +59,7 @@ object FeelHelper {
         if (effPct <= 0.0 || maxPulseUs <= 0) return 0
         val norm = (effPct / 100.0).coerceIn(0.0, 1.0)
         val mapped = if (energyLinear) kotlin.math.sqrt(norm) else norm
-        val cap = maxPulseUs.coerceIn(20, 2000)
+        val cap = maxPulseUs.coerceIn(20, 1000)
         val us = kotlin.math.round(mapped * cap).toInt()
         return if (us == 0) 2 else us
     }
@@ -500,13 +500,13 @@ object WaveformStore {
 
     fun loadMaxPulseUs(context: Context): Int {
         val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
-        return prefs.getInt(KEY_MAX_PULSE_US, 200).coerceIn(20, 2000)
+        return prefs.getInt(KEY_MAX_PULSE_US, 200).coerceIn(20, 1000)
     }
 
     fun saveMaxPulseUs(context: Context, us: Int) {
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putInt(KEY_MAX_PULSE_US, us.coerceIn(20, 2000))
+            .putInt(KEY_MAX_PULSE_US, us.coerceIn(20, 1000))
             .apply()
     }
 

@@ -95,7 +95,7 @@ class WaveformView @JvmOverloads constructor(
     ) {
         masterPower = power.coerceIn(0, 100)
         energyLinear = isEnergyLinear
-        maxPulseUs = maxUs.coerceIn(20, 2000)
+        maxPulseUs = maxUs.coerceIn(20, 1000)
         invalidate()
     }
 
