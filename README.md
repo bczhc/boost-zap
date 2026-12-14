@@ -1,6 +1,6 @@
 # BoostZap
 
-基于 **ESP32-C6-WROOM-1**（Rust `esp-hal` + `esp-rtos` / Embassy）的纯硬件 **MCPWM** 可编程升压脉冲发生器，配套 **Android 无线控制端**（Material 3 深色界面 + 实时波形画布 + 积木式波形编排器）与 **PC 串口调试 GUI**。
+基于 **ESP32-C6-Supermini**（Rust `esp-hal` + `esp-rtos` / Embassy）的可编程升压脉冲发生器，配套 **Android 无线控制端**（Material 3 深色界面 + 实时波形画布 + 积木式波形编排器）。
 
 ---
 
