@@ -45,7 +45,7 @@ cargo run
 
 > 首次编译会从 GitHub 拉取 [`keyer-lib`](https://github.com/bczhc/cw-keyer)（摩斯电码播放器），之后即可离线构建。
 
-> **Wi-Fi 说明**：固件默认自动连接 `2.4 GHz` 热点 `bczhc2`（密码 `13579000`），可在 [src/main.rs](src/main.rs) 顶部修改 `WIFI_SSID` 与 `WIFI_PASSWORD`。ESP32-C6 仅支持 **2.4 GHz** 频段，请确保手机个人热点开启了 2.4 GHz 频段。
+> **Wi-Fi 说明**：固件默认自动连接 `2.4 GHz` 热点 `hotspot1`（密码 `13579000`），可在 [src/main.rs](src/main.rs) 顶部修改 `WIFI_SSID` 与 `WIFI_PASSWORD`。ESP32-C6 仅支持 **2.4 GHz** 频段，请确保手机个人热点开启了 2.4 GHz 频段。
 
 ---
 

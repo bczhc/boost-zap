@@ -36,7 +36,7 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
-const WIFI_SSID: &str = "bczhc2";
+const WIFI_SSID: &str = "hotspot1";
 const WIFI_PASSWORD: &str = "13579000";
 const UDP_PORT: u16 = 4210;
 const BEACON_PORT: u16 = 4211;
