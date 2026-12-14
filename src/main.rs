@@ -36,8 +36,8 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
-const WIFI_SSID: &str = "hotspot1";
-const WIFI_PASSWORD: &str = "13579000";
+const WIFI_SSID: &str = env!("WIFI_SSID");
+const WIFI_PASSWORD: &str = env!("WIFI_PASSWORD");
 const UDP_PORT: u16 = 4210;
 const BEACON_PORT: u16 = 4211;
 
@@ -88,9 +88,7 @@ struct WaveStep {
 #[derive(Clone, Debug)]
 enum OutputMode {
     Off,
-    Constant {
-        freq_mhz: u32, // 1000 = 1.000 Hz
-    },
+    Constant,
     Waveform {
         steps: Vec<WaveStep, MAX_WAVE_STEPS>,
         looping: bool,
@@ -130,6 +128,8 @@ static MORSE_WPM: AtomicU8 = AtomicU8::new(20);
 static ENERGY_LINEAR: AtomicBool = AtomicBool::new(true);
 /// Monotonic generation counter incremented on every mode/waveform switch (never by POWER/CURVE).
 static WAVE_GEN: AtomicU32 = AtomicU32::new(0);
+/// Live constant-mode target frequency in mHz so dragging frequency updates smoothly without stopping MCPWM.
+static CONST_FREQ_MHZ: AtomicU32 = AtomicU32::new(0);
 /// Current waveform playback position and total cycle duration in ms (0 when not in WAVE mode).
 static WAVE_POS_MS: AtomicU32 = AtomicU32::new(0);
 static WAVE_TOTAL_MS: AtomicU32 = AtomicU32::new(0);
@@ -505,7 +505,7 @@ async fn pwm_task(mcpwm_periph: MCPWM0<'static>, gp14: GPIO14<'static>) {
                     CONFIG_CHANGED.wait().await;
                 }
             }
-            OutputMode::Constant { freq_mhz } => {
+            OutputMode::Constant => {
                 WAVE_POS_MS.store(0, Ordering::Relaxed);
                 WAVE_TOTAL_MS.store(0, Ordering::Relaxed);
                 stop_pwm_safely(&mut mcpwm.timer0, &mut pwm_pin, &mut timer_running).await;
@@ -514,6 +514,7 @@ async fn pwm_task(mcpwm_periph: MCPWM0<'static>, gp14: GPIO14<'static>) {
                     if WAVE_GEN.load(Ordering::Acquire) != my_gen {
                         break;
                     }
+                    let freq_mhz = CONST_FREQ_MHZ.load(Ordering::Relaxed);
                     let master = MASTER_POWER.load(Ordering::Relaxed);
                     let max_us = MAX_PULSE_US.load(Ordering::Relaxed);
                     let energy_linear = ENERGY_LINEAR.load(Ordering::Relaxed);
@@ -968,7 +969,7 @@ async fn handle_command(line: &str, allow_dbg: bool, out: &mut String<160>) {
         let st = STATE.lock().await;
         let mode_str = match st.mode {
             OutputMode::Off => "OFF",
-            OutputMode::Constant { .. } => "CONST",
+            OutputMode::Constant => "CONST",
             OutputMode::Waveform { .. } => "WAVE",
             OutputMode::Morse { .. } => "MORSE",
         };
@@ -1188,12 +1189,17 @@ async fn handle_command(line: &str, allow_dbg: bool, out: &mut String<160>) {
             } else {
                 let freq_mhz = ((freq * 1000.0) + 0.5) as u32;
                 let freq_mhz = freq_mhz.clamp(800, (MAX_FREQ_HZ as u32) * 1000);
-                {
+                CONST_FREQ_MHZ.store(freq_mhz, Ordering::Relaxed);
+                let already_const = {
                     let mut st = STATE.lock().await;
-                    st.mode = OutputMode::Constant { freq_mhz };
+                    let was_const = matches!(st.mode, OutputMode::Constant);
+                    st.mode = OutputMode::Constant;
                     st.cur_step = 0;
+                    was_const
+                };
+                if !already_const {
+                    WAVE_GEN.fetch_add(1, Ordering::AcqRel);
                 }
-                WAVE_GEN.fetch_add(1, Ordering::AcqRel);
                 CONFIG_CHANGED.signal(());
                 let master = MASTER_POWER.load(Ordering::Relaxed);
                 let max_us = MAX_PULSE_US.load(Ordering::Relaxed);
@@ -1305,7 +1311,7 @@ async fn main(spawner: Spawner) {
                     let st = STATE.lock().await;
                     let mode_str = match st.mode {
                         OutputMode::Off => "OFF",
-                        OutputMode::Constant { .. } => "CONST",
+                        OutputMode::Constant => "CONST",
                         OutputMode::Waveform { .. } => "WAVE",
                         OutputMode::Morse { .. } => "MORSE",
                     };

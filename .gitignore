@@ -1,3 +1,4 @@
 /target
+/wifi.toml
 __pycache__/
 *.pyc

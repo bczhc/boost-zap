@@ -45,7 +45,7 @@ cargo run
 
 > 首次编译会从 GitHub 拉取 [`keyer-lib`](https://github.com/bczhc/cw-keyer)（摩斯电码播放器），之后即可离线构建。
 
-> **Wi-Fi 说明**：固件默认自动连接 `2.4 GHz` 热点 `hotspot1`（密码 `13579000`），可在 [src/main.rs](src/main.rs) 顶部修改 `WIFI_SSID` 与 `WIFI_PASSWORD`。ESP32-C6 仅支持 **2.4 GHz** 频段，请确保手机个人热点开启了 2.4 GHz 频段。
+> **Wi-Fi 配置**：首次编译前先复制 [wifi.toml.example](wifi.toml.example) 为 `wifi.toml`（已加入 `.gitignore` 不会提交密码），在其中填写你的 **2.4 GHz** 热点 `ssid` 与 `password`；`build.rs` 会在编译时自动读取并注入固件。ESP32-C6 仅支持 2.4 GHz 频段。
 
 ---
 

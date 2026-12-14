@@ -1,0 +1,3 @@
+# Copy this file to `wifi.toml` and fill in your 2.4 GHz Wi-Fi credentials.
+ssid = "your-2.4ghz-ssid"
+password = "your-password"

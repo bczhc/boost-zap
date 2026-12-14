@@ -1,7 +1,49 @@
 fn main() {
     linker_be_nice();
+    load_wifi_config();
     // make sure linkall.x is the last linker script (otherwise might cause problems with flip-link)
     println!("cargo:rustc-link-arg=-Tlinkall.x");
+}
+
+fn load_wifi_config() {
+    println!("cargo:rerun-if-changed=wifi.toml");
+    let content = std::fs::read_to_string("wifi.toml").unwrap_or_else(|_| {
+        panic!(
+            "Missing `wifi.toml` in project root! Copy `wifi.toml.example` to `wifi.toml` and set `ssid` and `password`."
+        )
+    });
+
+    let mut ssid: Option<String> = None;
+    let mut password: Option<String> = None;
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        let unquoted = val
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .unwrap_or(val)
+            .to_string();
+
+        match key {
+            "ssid" => ssid = Some(unquoted),
+            "password" => password = Some(unquoted),
+            _ => {}
+        }
+    }
+
+    let ssid = ssid.expect("`wifi.toml` must define `ssid = \"...\"`");
+    let password = password.expect("`wifi.toml` must define `password = \"...\"`");
+    println!("cargo:rustc-env=WIFI_SSID={}", ssid);
+    println!("cargo:rustc-env=WIFI_PASSWORD={}", password);
 }
 
 fn linker_be_nice() {

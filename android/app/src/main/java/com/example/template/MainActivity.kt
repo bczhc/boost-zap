@@ -54,6 +54,7 @@ class MainActivity : AppCompatActivity() {
     private var maxPulseUs: Int = 200
     private var energyLinear: Boolean = true
     private var lastPowerSendMs: Long = 0L
+    private var lastFreqSendMs: Long = 0L
     private var manualFreqHz: Int = 60
     private var syncedConfigIp: String? = null
 
@@ -247,11 +248,16 @@ class MainActivity : AppCompatActivity() {
         }
         binding.saveCustomWaveButton.setOnClickListener { showSavePresetDialog() }
 
-        // Manual frequency tab
+        // Manual frequency tab (live throttled updates while dragging, just like power slider)
         binding.manualFreqSlider.addOnChangeListener { _, value, fromUser ->
             if (fromUser) {
                 manualFreqHz = value.roundToInt()
                 updateManualFreqUi(manualFreqHz)
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastFreqSendMs >= 60L) {
+                    lastFreqSendMs = now
+                    sendConstFreq(manualFreqHz, logCommand = false)
+                }
             }
         }
         binding.manualFreqSlider.addOnSliderTouchListener(object : Slider.OnSliderTouchListener {
@@ -259,7 +265,7 @@ class MainActivity : AppCompatActivity() {
             override fun onStopTrackingTouch(slider: Slider) {
                 manualFreqHz = slider.value.roundToInt()
                 updateManualFreqUi(manualFreqHz)
-                sendConstFreq(manualFreqHz)
+                sendConstFreq(manualFreqHz, logCommand = true)
             }
         })
         binding.applyManualFreqButton.setOnClickListener { sendConstFreq(manualFreqHz) }
@@ -530,13 +536,13 @@ class MainActivity : AppCompatActivity() {
         syncPlayheadFromDevice(pos, total, rttHalfMs)
     }
 
-    private fun sendConstFreq(hz: Int) {
+    private fun sendConstFreq(hz: Int, logCommand: Boolean = true) {
         isPlayingWave = false
         mainHandler.removeCallbacks(playheadRunnable)
         binding.waveformView.setPlayhead(-1f)
         binding.liveOutputBadge.text = "● 恒频 ${hz}Hz"
         binding.liveOutputBadge.setTextColor(Color.parseColor("#F59E0B"))
-        sendCommand(hz.toString())
+        sendCommand(hz.toString(), logCommand = logCommand)
     }
 
     private fun refreshCategoryFilterUi() {
