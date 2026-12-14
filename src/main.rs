@@ -130,6 +130,9 @@ static MORSE_WPM: AtomicU8 = AtomicU8::new(20);
 static ENERGY_LINEAR: AtomicBool = AtomicBool::new(true);
 /// Monotonic generation counter incremented on every mode/waveform switch (never by POWER/CURVE).
 static WAVE_GEN: AtomicU32 = AtomicU32::new(0);
+/// Current waveform playback position and total cycle duration in ms (0 when not in WAVE mode).
+static WAVE_POS_MS: AtomicU32 = AtomicU32::new(0);
+static WAVE_TOTAL_MS: AtomicU32 = AtomicU32::new(0);
 static STATE: Mutex<CriticalSectionRawMutex, SharedState> = Mutex::new(SharedState::new());
 static CONFIG_CHANGED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static WIFI_STATUS: Mutex<CriticalSectionRawMutex, String<96>> = Mutex::new(String::new());
@@ -488,6 +491,8 @@ async fn pwm_task(mcpwm_periph: MCPWM0<'static>, gp14: GPIO14<'static>) {
 
         match mode {
             OutputMode::Off => {
+                WAVE_POS_MS.store(0, Ordering::Relaxed);
+                WAVE_TOTAL_MS.store(0, Ordering::Relaxed);
                 stop_pwm_safely(&mut mcpwm.timer0, &mut pwm_pin, &mut timer_running).await;
                 {
                     let mut st = STATE.lock().await;
@@ -501,6 +506,8 @@ async fn pwm_task(mcpwm_periph: MCPWM0<'static>, gp14: GPIO14<'static>) {
                 }
             }
             OutputMode::Constant { freq_mhz } => {
+                WAVE_POS_MS.store(0, Ordering::Relaxed);
+                WAVE_TOTAL_MS.store(0, Ordering::Relaxed);
                 stop_pwm_safely(&mut mcpwm.timer0, &mut pwm_pin, &mut timer_running).await;
 
                 loop {
@@ -540,38 +547,54 @@ async fn pwm_task(mcpwm_periph: MCPWM0<'static>, gp14: GPIO14<'static>) {
                 stop_pwm_safely(&mut mcpwm.timer0, &mut pwm_pin, &mut timer_running).await;
 
                 let total_steps = steps.len() as u8;
-                let mut step_idx: usize = 0;
-                let mut step_start = Instant::now();
+                let total_dur_ms: u32 = steps
+                    .iter()
+                    .map(|s| s.duration_ms as u32)
+                    .sum::<u32>()
+                    .max(1);
+                let wave_origin = Instant::now();
+                WAVE_TOTAL_MS.store(total_dur_ms, Ordering::Relaxed);
+                WAVE_POS_MS.store(0, Ordering::Relaxed);
 
                 'wave: loop {
                     if WAVE_GEN.load(Ordering::Acquire) != my_gen {
                         break 'wave;
                     }
 
-                    if step_idx >= steps.len() {
-                        if looping {
-                            step_idx = 0;
-                            step_start = Instant::now();
-                        } else {
-                            {
-                                let mut st = STATE.lock().await;
-                                if WAVE_GEN.load(Ordering::Acquire) == my_gen {
-                                    st.mode = OutputMode::Off;
-                                }
+                    // Anchor to absolute wave_origin so stop_pwm_safely (3ms) and Wi-Fi
+                    // IRQ wakeups NEVER accumulate phase drift across segments or cycles.
+                    let total_elapsed = wave_origin.elapsed().as_millis();
+                    if !looping && total_elapsed >= total_dur_ms as u64 {
+                        {
+                            let mut st = STATE.lock().await;
+                            if WAVE_GEN.load(Ordering::Acquire) == my_gen {
+                                st.mode = OutputMode::Off;
                             }
-                            break 'wave;
                         }
+                        break 'wave;
+                    }
+
+                    let pos_ms = if looping {
+                        (total_elapsed % (total_dur_ms as u64)) as u32
+                    } else {
+                        total_elapsed as u32
+                    };
+                    WAVE_POS_MS.store(pos_ms, Ordering::Relaxed);
+
+                    let mut step_idx: usize = 0;
+                    let mut in_step_ms: u32 = pos_ms;
+                    for (idx, s) in steps.iter().enumerate() {
+                        let d = s.duration_ms as u32;
+                        if in_step_ms < d || idx + 1 == steps.len() {
+                            step_idx = idx;
+                            break;
+                        }
+                        in_step_ms -= d;
                     }
 
                     let step = steps[step_idx];
-                    let elapsed_ms = step_start.elapsed().as_millis() as u32;
-                    let dur_ms = step.duration_ms as u32;
-
-                    if elapsed_ms >= dur_ms {
-                        step_idx += 1;
-                        step_start = Instant::now();
-                        continue 'wave;
-                    }
+                    let dur_ms = (step.duration_ms as u32).max(1);
+                    let elapsed_ms = in_step_ms.min(dur_ms);
 
                     let frac = (elapsed_ms as f32) / (dur_ms as f32);
                     let f0 = step.freq_start_hz as f32;
@@ -613,7 +636,7 @@ async fn pwm_task(mcpwm_periph: MCPWM0<'static>, gp14: GPIO14<'static>) {
                         break 'wave;
                     }
 
-                    let remain_ms = (dur_ms - elapsed_ms) as u64;
+                    let remain_ms = (dur_ms - elapsed_ms).max(1) as u64;
                     let wait_ms = remain_ms.min(WAVE_UPDATE_MS);
                     if let Either::Second(_) =
                         select(Timer::after_millis(wait_ms), CONFIG_CHANGED.wait()).await
@@ -623,8 +646,12 @@ async fn pwm_task(mcpwm_periph: MCPWM0<'static>, gp14: GPIO14<'static>) {
                         }
                     }
                 }
+                WAVE_POS_MS.store(0, Ordering::Relaxed);
+                WAVE_TOTAL_MS.store(0, Ordering::Relaxed);
             }
             OutputMode::Morse { code } => {
+                WAVE_POS_MS.store(0, Ordering::Relaxed);
+                WAVE_TOTAL_MS.store(0, Ordering::Relaxed);
                 stop_pwm_safely(&mut mcpwm.timer0, &mut pwm_pin, &mut timer_running).await;
 
                 let mut player = Player::new(MORSE_WPM.load(Ordering::Relaxed) as f64);
@@ -945,20 +972,41 @@ async fn handle_command(line: &str, allow_dbg: bool, out: &mut String<160>) {
             OutputMode::Waveform { .. } => "WAVE",
             OutputMode::Morse { .. } => "MORSE",
         };
-        let _ = core::write!(
-            out,
-            "STATUS mode={} wpm={} power={}% max={}us curve={} freq={}.{:01}Hz pulse={}us step={}/{}\r\n",
-            mode_str,
-            MORSE_WPM.load(Ordering::Relaxed),
-            master,
-            max_us,
-            curve,
-            st.cur_freq_mhz / 1000,
-            (st.cur_freq_mhz % 1000) / 100,
-            st.cur_pulse_us,
-            st.cur_step,
-            st.total_steps
-        );
+        let wave_total = WAVE_TOTAL_MS.load(Ordering::Relaxed);
+        let wave_pos = WAVE_POS_MS.load(Ordering::Relaxed);
+        if wave_total > 0 {
+            let _ = core::write!(
+                out,
+                "STATUS mode={} wpm={} power={}% max={}us curve={} freq={}.{:01}Hz pulse={}us step={}/{} pos={}/{}ms\r\n",
+                mode_str,
+                MORSE_WPM.load(Ordering::Relaxed),
+                master,
+                max_us,
+                curve,
+                st.cur_freq_mhz / 1000,
+                (st.cur_freq_mhz % 1000) / 100,
+                st.cur_pulse_us,
+                st.cur_step,
+                st.total_steps,
+                wave_pos,
+                wave_total
+            );
+        } else {
+            let _ = core::write!(
+                out,
+                "STATUS mode={} wpm={} power={}% max={}us curve={} freq={}.{:01}Hz pulse={}us step={}/{}\r\n",
+                mode_str,
+                MORSE_WPM.load(Ordering::Relaxed),
+                master,
+                max_us,
+                curve,
+                st.cur_freq_mhz / 1000,
+                (st.cur_freq_mhz % 1000) / 100,
+                st.cur_pulse_us,
+                st.cur_step,
+                st.total_steps
+            );
+        }
         return;
     }
 
@@ -1216,7 +1264,7 @@ async fn main(spawner: Spawner) {
 
     let mut pkt_buf = [0u8; 1024];
     let mut resp = String::<160>::new();
-    let mut beacon = String::<64>::new();
+    let mut beacon = String::<96>::new();
     let beacon_ep = IpEndpoint::new(Ipv4Addr::BROADCAST.into(), BEACON_PORT);
 
     loop {
@@ -1224,9 +1272,14 @@ async fn main(spawner: Spawner) {
             let ip_u32 = u32::from_be_bytes(cfg.address.address().octets());
             IP_PACKED.store(ip_u32, Ordering::Relaxed);
         }
+        let beacon_interval = if WAVE_TOTAL_MS.load(Ordering::Relaxed) > 0 {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_secs(2)
+        };
         match select(
             socket.recv_from(&mut pkt_buf),
-            Timer::after(Duration::from_secs(2)),
+            Timer::after(beacon_interval),
         )
         .await
         {
@@ -1247,6 +1300,8 @@ async fn main(spawner: Spawner) {
                 if stack.is_config_up() {
                     beacon.clear();
                     let master = MASTER_POWER.load(Ordering::Relaxed);
+                    let wave_total = WAVE_TOTAL_MS.load(Ordering::Relaxed);
+                    let wave_pos = WAVE_POS_MS.load(Ordering::Relaxed);
                     let st = STATE.lock().await;
                     let mode_str = match st.mode {
                         OutputMode::Off => "OFF",
@@ -1254,16 +1309,31 @@ async fn main(spawner: Spawner) {
                         OutputMode::Waveform { .. } => "WAVE",
                         OutputMode::Morse { .. } => "MORSE",
                     };
-                    let _ = core::write!(
-                        beacon,
-                        "BOOSTZAP {} P={} F={}.{:01}Hz {}us W={}\n",
-                        mode_str,
-                        master,
-                        st.cur_freq_mhz / 1000,
-                        (st.cur_freq_mhz % 1000) / 100,
-                        st.cur_pulse_us,
-                        MORSE_WPM.load(Ordering::Relaxed)
-                    );
+                    if wave_total > 0 {
+                        let _ = core::write!(
+                            beacon,
+                            "BOOSTZAP {} P={} F={}.{:01}Hz {}us W={} POS={}/{}\n",
+                            mode_str,
+                            master,
+                            st.cur_freq_mhz / 1000,
+                            (st.cur_freq_mhz % 1000) / 100,
+                            st.cur_pulse_us,
+                            MORSE_WPM.load(Ordering::Relaxed),
+                            wave_pos,
+                            wave_total
+                        );
+                    } else {
+                        let _ = core::write!(
+                            beacon,
+                            "BOOSTZAP {} P={} F={}.{:01}Hz {}us W={}\n",
+                            mode_str,
+                            master,
+                            st.cur_freq_mhz / 1000,
+                            (st.cur_freq_mhz % 1000) / 100,
+                            st.cur_pulse_us,
+                            MORSE_WPM.load(Ordering::Relaxed)
+                        );
+                    }
                     let _ = socket.send_to(beacon.as_bytes(), beacon_ep).await;
                 }
             }

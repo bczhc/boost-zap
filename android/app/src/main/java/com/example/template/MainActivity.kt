@@ -7,6 +7,7 @@ import android.graphics.Color
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
@@ -66,11 +67,17 @@ class MainActivity : AppCompatActivity() {
     private val logLines = mutableListOf<String>()
     private var logExpanded = false
 
-    // Playhead animation state
+    // Playhead animation state (anchored to SystemClock.elapsedRealtime() + closed-loop sync)
+    @Volatile
     private var isPlayingWave = false
     private var isPlayingLoop = true
     private var playStartMs = 0L
     private var playTotalMs = 1000L
+    @Volatile
+    private var lastWaveCmdSentAtMs = 0L
+    @Volatile
+    private var lastPhaseSyncMs = 0L
+    private var lastStatusPollMs = 0L
 
     private val playheadRunnable = object : Runnable {
         override fun run() {
@@ -78,10 +85,16 @@ class MainActivity : AppCompatActivity() {
                 binding.waveformView.setPlayhead(-1f)
                 return
             }
-            val elapsed = System.currentTimeMillis() - playStartMs
+            val now = SystemClock.elapsedRealtime()
+            val elapsed = (now - playStartMs).coerceAtLeast(0L)
             if (isPlayingLoop) {
                 val frac = ((elapsed % playTotalMs).toFloat() / playTotalMs.toFloat()).coerceIn(0f, 1f)
                 binding.waveformView.setPlayhead(frac)
+                // Fallback unicast STATUS sync if broadcast UDP 4211 beacons aren't arriving
+                if (deviceIp != null && now - lastPhaseSyncMs > 1500 && now - lastStatusPollMs > 1000) {
+                    lastStatusPollMs = now
+                    sendCommand("STATUS", logCommand = false)
+                }
                 mainHandler.postDelayed(this, 33)
             } else {
                 if (elapsed >= playTotalMs) {
@@ -465,16 +478,56 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val tmp = WaveformPreset("tmp", currentWaveName, "", BuiltInWaveforms.CAT_CUSTOM, false, editingSteps)
+        val now = SystemClock.elapsedRealtime()
+        lastWaveCmdSentAtMs = now
+        lastPhaseSyncMs = now
         sendCommand(tmp.toCommand(looping))
 
         isPlayingWave = true
         isPlayingLoop = looping
-        playStartMs = System.currentTimeMillis()
-        playTotalMs = tmp.totalDurationMs().toLong()
+        playStartMs = now
+        playTotalMs = tmp.totalDurationMs().toLong().coerceAtLeast(1L)
         binding.liveOutputBadge.text = if (looping) "● 循环输出中" else "● 单次输出中"
         binding.liveOutputBadge.setTextColor(Color.parseColor("#22D3EE"))
         mainHandler.removeCallbacks(playheadRunnable)
         mainHandler.post(playheadRunnable)
+    }
+
+    private fun syncPlayheadFromDevice(posMs: Long, totalMs: Long, rttHalfMs: Long = 0L) {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastWaveCmdSentAtMs < 200L) return
+        mainHandler.post {
+            if (!isPlayingWave || destroyed.get()) return@post
+            if (totalMs <= 0L || kotlin.math.abs(totalMs - playTotalMs) > 20L) return@post
+
+            val curNow = SystemClock.elapsedRealtime()
+            val cycle = playTotalMs.coerceAtLeast(1L)
+            val devicePos = ((posMs + rttHalfMs) % cycle + cycle) % cycle
+            val localPos = ((curNow - playStartMs) % cycle + cycle) % cycle
+            var err = localPos - devicePos
+            if (err > cycle / 2) err -= cycle
+            if (err < -cycle / 2) err += cycle
+
+            if (kotlin.math.abs(err) > 80L) {
+                playStartMs += err
+            } else if (kotlin.math.abs(err) > 8L) {
+                playStartMs += err / 2
+            }
+            lastPhaseSyncMs = curNow
+        }
+    }
+
+    private fun parseAndSyncPosToken(msg: String, rttHalfMs: Long = 0L) {
+        // Matches POS=1234/3500 (from beacon) or pos=1234/3500ms (from STATUS)
+        val idx = msg.indexOf("POS=", ignoreCase = true)
+        if (idx < 0) return
+        val after = msg.substring(idx + 4)
+        val token = after.substringBefore(' ').removeSuffix("ms")
+        val slash = token.indexOf('/')
+        if (slash <= 0) return
+        val pos = token.substring(0, slash).toLongOrNull() ?: return
+        val total = token.substring(slash + 1).toLongOrNull() ?: return
+        syncPlayheadFromDevice(pos, total, rttHalfMs)
     }
 
     private fun sendConstFreq(hz: Int) {
@@ -1033,6 +1086,22 @@ class MainActivity : AppCompatActivity() {
                                     syncConfigToDeviceIfNeeded(ip)
                                 }
                                 setConnectionPill("● 已连接 $ip (点此管理)", "#10B981")
+                                if (msg.startsWith("BOOSTZAP WAVE")) {
+                                    parseAndSyncPosToken(msg)
+                                } else if (msg.startsWith("BOOSTZAP OFF") && isPlayingWave) {
+                                    val now = SystemClock.elapsedRealtime()
+                                    if (now - lastWaveCmdSentAtMs > 1200L) {
+                                        mainHandler.post {
+                                            if (isPlayingWave && !destroyed.get()) {
+                                                isPlayingWave = false
+                                                mainHandler.removeCallbacks(playheadRunnable)
+                                                binding.waveformView.setPlayhead(-1f)
+                                                binding.liveOutputBadge.text = "待机 OFF"
+                                                binding.liveOutputBadge.setTextColor(Color.parseColor("#9CA3AF"))
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         } catch (_: SocketTimeoutException) {
                         }
@@ -1154,15 +1223,27 @@ class MainActivity : AppCompatActivity() {
                         sock.soTimeout = if (maxAttempts > 1) 400 else 600
                         val addr = InetAddress.getByName(ip)
                         val data = "$cmd\n".toByteArray(Charsets.US_ASCII)
+                        val sendAt = SystemClock.elapsedRealtime()
                         sock.send(DatagramPacket(data, data.size, addr, UDP_PORT))
                         if (logCommand && attempt == 1) appendLog("> $cmd")
 
                         val buf = ByteArray(256)
                         val pkt = DatagramPacket(buf, buf.size)
                         sock.receive(pkt)
+                        val recvAt = SystemClock.elapsedRealtime()
+                        val rttHalf = ((recvAt - sendAt) / 2L).coerceIn(0L, 200L)
                         val resp = String(pkt.data, 0, pkt.length, Charsets.UTF_8).trim()
                         if (logCommand) appendLog("< $resp")
                         setConnectionPill("● 已连接 $ip (点此管理)", "#10B981")
+                        if (resp.startsWith("OK WAVE")) {
+                            mainHandler.post {
+                                if (isPlayingWave && !destroyed.get()) {
+                                    playStartMs = recvAt - rttHalf
+                                }
+                            }
+                        } else if (resp.startsWith("STATUS mode=WAVE")) {
+                            parseAndSyncPosToken(resp, rttHalf)
+                        }
                         return@execute
                     }
                 } catch (e: Exception) {
