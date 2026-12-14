@@ -1,14 +1,80 @@
 # BoostZap
 
-基于 **ESP32-C6-Supermini**（Rust `esp-hal` + `esp-rtos` / Embassy）的可编程升压脉冲发生器，配套 **Android 无线控制端**（Material 3 深色界面 + 实时波形画布 + 积木式波形编排器）。
+从整蛊电人口香糖中拆下的自耦变压器（蓝色电感），配合ESP32-C6-supermini制作的电击玩具，基于 **ESP32-C6-Supermini**，配套 **Android 无线控制端**。
 
----
+## 电路原理
 
-## 电路与工作原理
+单片机控制nmos对电感初级线圈通电，在次级线圈产生的正反激电压（主要是反激电压）可以起到电击的效果。
 
-- **硬件拓扑**：耦合电感（自耦升压变压器）初级采用 **NMOS 低端驱动**，栅极（Gate）直连 ESP32-C6 的 **`GPIO14`**；次级另一端与 `VCC (3.3V)` 之间作为输出端。
-  - `GPIO14 = 高电平`：NMOS 导通，初级线圈充电储能（充能时间 $t_{on}$ 上限硬限制为 **`1.0 ms`**，防止电感磁芯饱和）。
-  - `GPIO14 = 低电平`：NMOS 关断，磁场迅速坍缩，在次级感应出高压负反激尖峰。
+**硬件拓扑**：耦合电感（自耦升压变压器）初级采用 **NMOS 低端驱动**，栅极（Gate）直连 ESP32-C6 的 **`GPIO14`**；次级另一端与 `VCC (3.3V)` 之间作为输出端。
+- `GPIO14 = 高电平`：NMOS 导通，初级线圈充电储能（充能时间 $t_{on}$ 上限硬限制为 **`1.0 ms`**，防止电感磁芯饱和）。
+- `GPIO14 = 低电平`：NMOS 关断，磁场迅速坍缩，在次级感应出高压负反激尖峰。
+
+一个“波形”包含“强度”和“频率”随时间的两个变量（如下图蓝色与橙色所示）。控制栅极高电平时间（电感充能时间，微秒级别）来控制强度，MOS开关频率即为频率。目前的电路，“强度”在固件层上限是2000μs，但实际不出1000μs就使电感饱和，也就是达到最大输出功率。
+
+电流输出使用2.5mm TS接口，与市面上的电击类产品通用。
+
+## 软件控制
+
+上位机Android程序：<https://github.com/bczhc/boost-zap>，示例截图：
+
+<table>
+  <tr>
+    <td><img height="400" src="https://image.lceda.cn/pullimage/50vhC1dP8nlX3R6XWLYdQ4CF1CVqwcM9PUzkTXnb.jpeg"/></td>
+    <td><img height="400" src="https://image.lceda.cn/pullimage/NdSKK89UUpn0nEloqgSPWNJND3FrtKV80z94n93r.jpeg"/></td>
+    <td><img height="400" src="https://image.lceda.cn/pullimage/PWV266tNLnbh8IBAuGV06bBxBoTWEJst4bpmvgAr.jpeg"/></td>
+  </tr>
+</table>
+
+## 使用方法
+
+给板子USB通电后，默认连接SSID `hotspot1`，密码 `13579000`的2.4G WiFi（在`wifi.toml`中更改，更改后重新烧录esp）。手机处于同一局域网，打开软件显示“已连接”即可操作。
+
+为了安全起见，使用时请：1，USB供电与市电隔离（如使用充电宝）；2，电流勿过心脏、头、颈部。
+
+## 负载特性实测
+
+| 负载电阻 ($R$) | 正激峰值 ($V_{\text{high}}$) | 反激峰值 ($V_{\text{low}}$) |
+| --- | --- | --- |
+| `450 Ω` | `8.67 V` | `-22 V` |
+| `2.2 kΩ` | `21.67 V` | `-93 V` |
+| `10 kΩ` | `33.3 V` | `-171.6 V` |
+
+**单次脉冲波形（2.2kΩ负载）**：
+
+<img width="500" alt="2.2kΩ 单次脉冲波形" src="https://image.lceda.cn/oshwhub/pullImage/97a8633573d448f485090ecb2fe5dd5e.png" />
+
+**`2.2 kΩ` 负载单脉冲能量计算**
+
+1. **正激能量（$E_{\text{fwd}}$，纯锯齿波 / 三角形近似）**
+
+   如图，正激阶段电压从 $v_{\text{high}} = 22\ \text{V}$ 在 $t_{\text{on}} = 700\ \mu\text{s}$ 内线性下降至 $0$，负载 $R = 2200\ \Omega$：
+
+   $$v(t) = v_{\text{high}}\left(1 - \frac{t}{t_{\text{on}}}\right), \quad 0 \le t \le t_{\text{on}}$$
+
+   $$E_{\text{fwd}} = \int_0^{t_{\text{on}}} \frac{v(t)^2}{R}\,dt = \frac{v_{\text{high}}^2}{R} \int_0^{t_{\text{on}}} \left(1 - \frac{t}{t_{\text{on}}}\right)^2 dt = \frac{v_{\text{high}}^2 \cdot t_{\text{on}}}{3 R}$$
+
+   代入数值：
+
+   $$E_{\text{fwd}} = \frac{22^2 \times 700 \times 10^{-6}}{3 \times 2200} \approx 51.33\ \mu\text{J}$$
+
+2. **反激能量（$E_{\text{fly}}$，指数衰减模型）**
+
+   如图，关断瞬间反激峰值 $v_{\text{low}} = -93\ \text{V}$，衰减至峰值一半的时间 $t_{50\%} = 58\ \mu\text{s}$。按一阶指数衰减 $v(t) = v_{\text{low}} e^{-t/\tau}$ 建模：
+
+   $$e^{-t_{50\%}/\tau} = \frac{1}{2} \implies \tau = \frac{t_{50\%}}{\ln 2} = \frac{58\ \mu\text{s}}{\ln 2} \approx 83.68\ \mu\text{s}$$
+
+   对反激阶段功率积分：
+
+   $$E_{\text{fly}} = \int_0^{\infty} \frac{v(t)^2}{R}\,dt = \frac{v_{\text{low}}^2}{R} \int_0^{\infty} e^{-2t/\tau}\,dt = \frac{v_{\text{low}}^2 \cdot \tau}{2 R} = \frac{v_{\text{low}}^2 \cdot t_{50\%}}{2 R \ln 2}$$
+
+   代入数值：
+
+   $$E_{\text{fly}} = \frac{(-93)^2 \times 58 \times 10^{-6}}{2 \times 2200 \times \ln 2} \approx 164.48\ \mu\text{J}$$
+
+3. **单脉冲总能量**
+
+   $$E_{\text{total}} = E_{\text{fwd}} + E_{\text{fly}} \approx 51.33 + 164.48 = 215.81\ \mu\text{J} \approx 0.22\ \text{mJ}$$
 
 ---
 
@@ -102,3 +168,4 @@ cd ~/code/boost-zap
 
 - 高压反激升压电路存在电击与过流风险，调试时务必先从低强度（如 `10% ~ 30%`）或空载/接示波器测试开始。
 - 固件层已做最大 `1000 μs` 脉宽与 `80%` 占空比硬限制，请勿在未评估电感饱和电流的情况下盲目调高脉宽上限。
+
